@@ -64,7 +64,7 @@ public sealed class YAMLLocalisationParserTests
 
         // Current behavior: start at the first double quote and include the rest of the line
         Assert.That(key2.desc, Is.EqualTo("\"value2\""));
-        Assert.That(key2.value.Value, Is.EqualTo('2'));
+        Assert.That(key2.value.Value, Is.EqualTo("2"));
 
         Assert.That(key3.desc, Is.EqualTo("\"\" #comment2"));
 
@@ -72,7 +72,7 @@ public sealed class YAMLLocalisationParserTests
         Assert.That(key4.value, Is.Null);
 
         Assert.That(key5.desc, Is.EqualTo("\"va\\\"lue5\" #comment4"));
-        Assert.That(key5.value.Value, Is.EqualTo('5'));
+        Assert.That(key5.value.Value, Is.EqualTo("5"));
 
         Assert.That(key6.desc, Is.EqualTo("\"value6\"#comment4"));
         Assert.That(key7.desc, Is.EqualTo("\"val§ue7\"#comment5"));
@@ -104,12 +104,12 @@ public sealed class YAMLLocalisationParserTests
         Assert.That(key1.desc, Is.EqualTo(" value1"));
         Assert.That(key1.value, Is.Null);
         Assert.That(key2.desc, Is.EqualTo("value2"));
-        Assert.That(key2.value.Value, Is.EqualTo('2'));
+        Assert.That(key2.value.Value, Is.EqualTo("2"));
         Assert.That(key3.desc, Is.EqualTo(""));
         Assert.That(key4.desc, Is.EqualTo("va\"lue4"));
         Assert.That(key4.value, Is.Null);
         Assert.That(key5.desc, Is.EqualTo("va\"lue5"));
-        Assert.That(key5.value.Value, Is.EqualTo('5'));
+        Assert.That(key5.value.Value, Is.EqualTo("5"));
         Assert.That(key6.desc, Is.EqualTo("value6"));
         Assert.That(key7.desc, Is.EqualTo("val§ue7"));
         Assert.That(key8.desc, Is.EqualTo("val:ue8"));
