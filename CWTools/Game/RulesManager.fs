@@ -1086,27 +1086,27 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 let findCallParams (pos: range) =
                     findEntityNode pos |> Option.map (snd >> extractCallParams) |> Option.defaultValue []
 
-                let rec findNestedCalls (node: Node) =
-                    let leafCalls =
-                        node.Values
-                        |> List.choose (fun l ->
-                            let key = lower l.Key
-                            if Map.containsKey key scriptedDefinitions then Some(l.Key, [], l.Position) else None)
+                let findNestedCalls (node: Node) =
+                    let calls = ResizeArray<string * (string * string) list * range>()
 
-                    let nodeCalls =
-                        node.Nodes
-                        |> Seq.choose (fun n ->
-                            let key = lower n.Key
+                    let rec visit (current: Node) =
+                        for value in current.Values do
+                            let key = lower value.Key
+
                             if Map.containsKey key scriptedDefinitions then
-                                Some(n.Key, extractCallParams n, n.Position)
-                            else
-                                None)
-                        |> List.ofSeq
+                                calls.Add(value.Key, [], value.Position)
 
-                    let childCalls =
-                        node.Nodes |> Seq.collect findNestedCalls |> List.ofSeq
+                        for child in current.Nodes do
+                            let key = lower child.Key
 
-                    leafCalls @ nodeCalls @ childCalls
+                            if Map.containsKey key scriptedDefinitions then
+                                calls.Add(child.Key, extractCallParams child, child.Position)
+
+                        for child in current.Nodes do
+                            visit child
+
+                    visit node
+                    List.ofSeq calls
 
                 // Scope inspection is relatively expensive. Restrict it to effects that can save
                 // a target directly or through a bounded scripted-effect call chain.
@@ -1213,8 +1213,15 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                             match Map.tryFind nameKey scriptedDefinitions with
                             | None -> []
                             | Some(definitionEntity, definitionNode) ->
-                                let expandedNode = STLProcess.cloneNode definitionNode
-                                replaceNodeScriptedParameters parameters expandedNode
+                                // Most calls pass no parameters. Avoid a deep clone and a
+                                // second tree walk when parameter substitution is a no-op.
+                                let expandedNode =
+                                    if List.isEmpty parameters then
+                                        definitionNode
+                                    else
+                                        let cloned = STLProcess.cloneNode definitionNode
+                                        replaceNodeScriptedParameters parameters cloned
+                                        cloned
 
                                 let rootNode = Node("root")
                                 rootNode.AllArray <- [| NodeC expandedNode |]
@@ -1232,13 +1239,16 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                                     tempInfoService.GetSavedEventTargets expandedEntity
                                     |> onlyConcreteEventTargets callContext expandedEntity expandedNode
 
+                                // The definition's root context is invariant for every nested
+                                // call. Recomputing GetInfo per nested call dominated large
+                                // scripted-effect expansions.
+                                let rootContext =
+                                    infoContextAtPosition expandedEntity expandedNode.Position
+                                    |> Option.defaultValue settings.defaultContext
+
                                 let nested =
                                     findNestedCalls expandedNode
                                     |> List.collect (fun (nestedName, nestedParams, nestedPosition) ->
-                                        let rootContext =
-                                            infoContextAtPosition expandedEntity expandedNode.Position
-                                            |> Option.defaultValue settings.defaultContext
-
                                         let nestedContext =
                                             infoContextAtPosition expandedEntity nestedPosition
                                             |> Option.map (fun staticContext ->
