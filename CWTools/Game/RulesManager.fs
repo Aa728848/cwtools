@@ -1,6 +1,7 @@
 namespace CWTools.Games
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Linq
 open System.Text.RegularExpressions
@@ -1264,17 +1265,37 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
                                 (direct, directEventTargets) :: nested
 
+                // Top-level calls with the same effect, parameters and context produce
+                // identical expansions. Reuse them across the reference-based and
+                // scope-aware passes; nested calls keep their own visited set.
+                let topLevelExpansions =
+                    ConcurrentDictionary<
+                        string,
+                        Lazy<(Map<string, ResizeArray<string * range>> * (string * range * Scope) list) list>
+                     >()
+
+                let collectFromTopLevel name parameters callContext =
+                    let key = lower name + "|" + canonicalParams parameters + "|" + contextKey callContext
+
+                    let cached =
+                        topLevelExpansions.GetOrAdd(
+                            key,
+                            fun _ ->
+                                lazy
+                                    (collectFromScriptedEffect 0 name parameters callContext Set.empty)
+                        )
+
+                    cached.Value
+
                 let rawReferencedExpansions =
                     entityFacts
                     |> PSeq.collect (fun struct (_, scriptedEffectReferences, _) -> scriptedEffectReferences)
                     |> PSeq.filter (fun reference -> reference.referenceType = ReferenceType.TypeDef)
                     |> PSeq.collect (fun reference ->
-                        collectFromScriptedEffect
-                            0
+                        collectFromTopLevel
                             (reference.name.GetString())
                             (findCallParams reference.position)
                             settings.defaultContext
-                            Set.empty
                         |> Seq.map (fun expansion -> reference.position, expansion))
                     |> Seq.toList
 
@@ -1292,7 +1313,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         |> Seq.filter (fun (effectName, _, _) -> Set.contains (lower effectName) targetSavingEffects)
                         |> Seq.collect (fun (effectName, parameters, position) ->
                             scriptedEffectContextAtPosition entity position
-                            |> Option.map (fun ctx -> collectFromScriptedEffect 0 effectName parameters ctx Set.empty)
+                            |> Option.map (fun ctx -> collectFromTopLevel effectName parameters ctx)
                             |> Option.defaultValue []
                             |> Seq.map (fun expansion -> position, expansion)))
                     |> Seq.toList
