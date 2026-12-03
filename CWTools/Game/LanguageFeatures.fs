@@ -30,9 +30,94 @@ module LanguageFeatures =
     let private typeReferenceFallbackCache =
         ConcurrentDictionary<struct (int * int * string * string), range list>()
 
+    [<Literal>]
+    let internal GlobalScriptVariablesCacheMaxEntries = 8
+
+    let private globalScriptVariablesCache =
+        ConcurrentDictionary<struct (int * int), string list>()
+
+    /// Count both brace characters in one pass. Completion and hover walk many
+    /// source lines; allocating two char arrays per line for the same count was
+    /// a measurable per-keystroke cost. This deliberately counts raw characters,
+    /// matching the previous ToCharArray/filter semantics (no quote handling).
+    let internal countBraces (text: string) =
+        let mutable opens = 0
+        let mutable closes = 0
+
+        for i = 0 to text.Length - 1 do
+            match text.[i] with
+            | '{' -> opens <- opens + 1
+            | '}' -> closes <- closes + 1
+            | _ -> ()
+
+        struct (opens, closes)
+
+    // Completion/hover run these patterns on every request. Keep the immutable
+    // patterns rooted once instead of constructing a Regex object per keystroke.
+    let private inlinePathDefaultPattern =
+        System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*\|[^$]*\$")
+
+    let private inlinePathParameterWithDefaultsPattern =
+        System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*(?:\|[^$]*)?\$")
+
+    let private inlinePathParameterStrictPattern =
+        System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*\$")
+
+    let private expressionVariablePattern =
+        System.Text.RegularExpressions.Regex(@"(?:^|[\s\+\-\*/\\(])\s*([A-Za-z_][A-Za-z0-9_$]*)$")
+
+    let private expressionOperatorTailPattern =
+        System.Text.RegularExpressions.Regex(@"[\s\+\-\*/\\(\[\]]$")
+
+    let private inlineDirectPattern =
+        System.Text.RegularExpressions.Regex(@"^\s*inline_script\s*=\s*([^{}\s]*)$")
+
+    let private scriptedParameterPattern =
+        System.Text.RegularExpressions.Regex(@"\$([A-Za-z_][A-Za-z0-9_]*)\$")
+
+    let private scriptLinePattern =
+        System.Text.RegularExpressions.Regex(@"^\s*script\s*=")
+
+    let private scriptNameSingleLinePattern =
+        System.Text.RegularExpressions.Regex(@"inline_script\s*=\s*\{[^}]*script\s*=\s*([^|\s]*)$")
+
+    let private scriptAssignmentPattern =
+        System.Text.RegularExpressions.Regex(@"\bscript\s*=\s*([^\s}]+)")
+
+    let private scriptAssignmentNoPipePattern =
+        System.Text.RegularExpressions.Regex(@"\bscript\s*=\s*([^\s}|]+)")
+
+    let private valuePattern =
+        System.Text.RegularExpressions.Regex(@"value\s*:\s*([^|\s]+)\|")
+
+    let private scriptKeyPattern =
+        System.Text.RegularExpressions.Regex(@"\bscript\s*=")
+
+    let private inlineScriptKeyPattern =
+        System.Text.RegularExpressions.Regex(@"inline_script\s*=")
+
+    let private inlineScriptDirectHoverPattern =
+        System.Text.RegularExpressions.Regex(@"inline_script\s*=\s*([^\s{}|]+)")
+
+    let private keyValuePattern =
+        System.Text.RegularExpressions.Regex(@"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("".*?""|[^\s{}#]+)")
+
+    let private bareKeyValuePattern =
+        System.Text.RegularExpressions.Regex(@"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\s{}#]+)")
+
+    let private expressionBlockPattern =
+        System.Text.RegularExpressions.Regex(@"@\[([^\]]+)\]")
+
+    let private expressionParameterPattern =
+        System.Text.RegularExpressions.Regex(@"\$([A-Za-z0-9_]+)(?:\|[^$]*)?\$")
+
+    let private variableReferencePattern =
+        System.Text.RegularExpressions.Regex(@"@([A-Za-z_][A-Za-z0-9_]*)")
+
     let clearCompletionEntityCache () =
         completionEntityCache.Clear()
         infoEntityCache.Clear()
+        globalScriptVariablesCache.Clear()
 
     let clearTypeReferenceIndexCache () =
         typeReferenceIndexCache.Clear()
@@ -121,26 +206,47 @@ module LanguageFeatures =
     let private entityScriptedParamMap (e: Entity) (lazyObj: obj) : Map<string, string list> =
         getOrBuildScriptedEffectParamMapCacheValue e.filepath lazyObj (fun () -> buildScriptedEffectParamMap e)
 
-    let internal getGlobalScriptVariables (resourceManager: IResourceAPI<_>) =
-        try
-            resourceManager.AllEntities()
-            |> Seq.choose (fun struct (e, _) ->
-                if e.filepath.Contains("scripted_variables", StringComparison.OrdinalIgnoreCase) ||
-                   e.logicalpath.Contains("scripted_variables", StringComparison.OrdinalIgnoreCase) then
-                    Some e.entity
-                else None)
-            |> Seq.collect (fun entity ->
+    let internal getGlobalScriptVariables (resourceManager: IResourceAPI<_>) (workspaceIdentity: obj) =
+        // ResourceManager.Api returns a fresh interface wrapper on every access,
+        // so its identity cannot key this cache. Callers pass the owning manager.
+        let managerId = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(workspaceIdentity)
+        let version = ResourceManagerEager.currentResource ()
+        let cacheKey = struct (managerId, version)
+
+        match globalScriptVariablesCache.TryGetValue cacheKey with
+        | true, cached -> cached
+        | _ ->
+            let result =
                 try
-                    CWTools.Validation.Stellaris.STLValidation.getDefinedVariables entity
+                    resourceManager.AllEntities()
+                    |> Seq.choose (fun struct (e, _) ->
+                        if e.filepath.Contains("scripted_variables", StringComparison.OrdinalIgnoreCase) ||
+                           e.logicalpath.Contains("scripted_variables", StringComparison.OrdinalIgnoreCase) then
+                            Some e.entity
+                        else None)
+                    |> Seq.collect (fun entity ->
+                        try
+                            CWTools.Validation.Stellaris.STLValidation.getDefinedVariables entity
+                        with ex ->
+                            logDiag $"getDefinedVariables failed: %s{ex.Message}"
+                            [])
+                    |> Seq.filter (fun v -> not (v.StartsWith("@[")) && not (v.StartsWith(@"@\[")))
+                    |> Seq.distinct
+                    |> Seq.toList
                 with ex ->
-                    logDiag $"getDefinedVariables failed: %s{ex.Message}"
-                    [])
-            |> Seq.filter (fun v -> not (v.StartsWith("@[")) && not (v.StartsWith(@"@\[")))
-            |> Seq.distinct
-            |> Seq.toList
-        with ex ->
-            logDiag $"getGlobalScriptVariables failed: %s{ex.Message}"
-            []
+                    logDiag $"getGlobalScriptVariables failed: %s{ex.Message}"
+                    []
+
+            // Do not publish a scan that raced across a resource epoch. Epoch and
+            // manager identity are both part of the key, so a cached value can
+            // never be reused for a different workspace generation.
+            if ResourceManagerEager.currentResource () = version then
+                if globalScriptVariablesCache.Count >= GlobalScriptVariablesCacheMaxEntries then
+                    globalScriptVariablesCache.Clear()
+
+                globalScriptVariablesCache.TryAdd(cacheKey, result) |> ignore
+
+            result
 
     let private isSameText (left: string) (right: string) =
         String.Equals(left, right, StringComparison.Ordinal)
@@ -529,14 +635,11 @@ module LanguageFeatures =
             filepath.Contains("common/inline_scripts", StringComparison.OrdinalIgnoreCase) ||
             filepath.Contains("common\\inline_scripts", StringComparison.OrdinalIgnoreCase)
 
-        let inlinePathDefaultPattern =
-            System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*\|[^$]*\$")
-
         let inlinePathParameterPattern allowPathDefaults =
             if allowPathDefaults then
-                System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*(?:\|[^$]*)?\$")
+                inlinePathParameterWithDefaultsPattern
             else
-                System.Text.RegularExpressions.Regex(@"\$[A-Za-z_][A-Za-z0-9_]*\$")
+                inlinePathParameterStrictPattern
 
         let canMatchParameterizedInlinePath allowPathDefaults (path: string) =
             allowPathDefaults || not (inlinePathDefaultPattern.IsMatch path)
@@ -567,16 +670,15 @@ module LanguageFeatures =
                     // 检查当前是否在输入变量名
                     // 在表达式内部，变量名没有 @ 前缀，直接是 wsg_armor_add 这样的形式
                     // 匹配模式：操作符或空格后的标识符，或者表达式开头的标识符
-                    let varPattern = System.Text.RegularExpressions.Regex(@"(?:^|[\s\+\-\*/\(])\s*([A-Za-z_][A-Za-z0-9_$]*)$")
-                    let varMatch = varPattern.Match(exprContent)
+                    let varMatch = expressionVariablePattern.Match(exprContent)
 
                     // 如果正在输入变量名，或者刚输入了操作符/空格
-                    if varMatch.Success || System.Text.RegularExpressions.Regex(@"[\s\+\-\*/\(\[]$").IsMatch(exprContent) then
+                    if varMatch.Success || expressionOperatorTailPattern.IsMatch(exprContent) then
                         log (sprintf "tryExpressionCompletion: completing scripted_variable (match: %b, content: '%s')" varMatch.Success exprContent)
 
                         // 获取所有 scripted_variables
                         let scriptedVars =
-                            getGlobalScriptVariables resourceManager.Api
+                            getGlobalScriptVariables resourceManager.Api resourceManager
                             |> List.toArray
 
                         if scriptedVars.Length > 0 then
@@ -623,7 +725,6 @@ module LanguageFeatures =
 
                     // Check for no-brace form: inline_script = path
                     // e.g. "inline_script = comp|" or "inline_script = |"
-                    let inlineDirectPattern = System.Text.RegularExpressions.Regex(@"^\s*inline_script\s*=\s*([^{}\s]*)$")
                     let inlineDirectMatch = inlineDirectPattern.Match(textBeforeCursor)
                     if inlineDirectMatch.Success then
                         log (sprintf "tryInlineScriptCompletion: direct form 'inline_script = path', prefix='%s'" inlineDirectMatch.Groups.[1].Value)
@@ -666,8 +767,7 @@ module LanguageFeatures =
                             None
                         else
                             let l = split.[lineIdx].Trim()
-                            let openBraces = l.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                            let closeBraces = l.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                            let struct (openBraces, closeBraces) = countBraces l
                             let braceDelta = openBraces - closeBraces
                             // Going upward: { increases depth (exiting a block opening),
                             // } decreases depth (entering a block closing).
@@ -690,8 +790,7 @@ module LanguageFeatures =
                         let openIdx = line.IndexOf('{')
                         if trimmedLine.StartsWith("inline_script") && openIdx >= 0 && col > openIdx then
                             let upToCursor = line.Substring(0, min col line.Length)
-                            let opens = upToCursor |> Seq.filter (fun c -> c = '{') |> Seq.length
-                            let closes = upToCursor |> Seq.filter (fun c -> c = '}') |> Seq.length
+                            let struct (opens, closes) = countBraces upToCursor
                             if opens - closes > 0 then Some currentLineIdx else None
                         else None
 
@@ -711,8 +810,7 @@ module LanguageFeatures =
                             | None ->
                                 try
                                     let fileContent = getFileText filepath
-                                    let regex = System.Text.RegularExpressions.Regex(@"\$([A-Za-z_][A-Za-z0-9_]*)\$")
-                                    let matches = regex.Matches(fileContent)
+                                    let matches = scriptedParameterPattern.Matches(fileContent)
                                     [ for m in matches -> m.Groups.[1].Value ] |> List.distinct
                                 with ex ->
                                     logDiag $"extractParamsFromFile failed for {filepath}: %s{ex.Message}"
@@ -742,12 +840,10 @@ module LanguageFeatures =
                         // 1. Check if on script = | line (script path completion)
                         let currentLineTrimmed = split.[currentLineIdx].Trim()
                         let isOnScriptLine =
-                            let scriptLinePattern = System.Text.RegularExpressions.Regex(@"^\s*script\s*=")
                             scriptLinePattern.IsMatch(split.[currentLineIdx]) &&
                             not (currentLineTrimmed.StartsWith("inline_script"))
 
-                        let scriptNamePatternSingleLine = System.Text.RegularExpressions.Regex(@"inline_script\s*=\s*\{[^}]*script\s*=\s*([^|\s]*)$")
-                        let scriptNameMatchSingleLine = scriptNamePatternSingleLine.Match(textBeforeCursor)
+                        let scriptNameMatchSingleLine = scriptNameSingleLinePattern.Match(textBeforeCursor)
 
                         if scriptNameMatchSingleLine.Success || isOnScriptLine then
                             log "tryInlineScriptCompletion: script name/path completion"
@@ -774,18 +870,16 @@ module LanguageFeatures =
                                     if lineIdx >= split.Length then lineIdx - 1
                                     else
                                         let l = split.[lineIdx]
-                                        let openBraces = l.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                                        let closeBraces = l.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                                        let struct (openBraces, closeBraces) = countBraces l
                                         let newDepth = depth + openBraces - closeBraces
                                         if newDepth <= 0 then lineIdx
                                         else findBlockEnd (lineIdx + 1) newDepth
                                 let blockEndLine = findBlockEnd inlineScriptLineIdx 0
 
-                                let scriptPattern = System.Text.RegularExpressions.Regex(@"\bscript\s*=\s*([^\s}]+)")
                                 let mutable result = None
                                 for i in inlineScriptLineIdx .. blockEndLine do
                                     if result.IsNone && i >= 0 && i < split.Length then
-                                        let m = scriptPattern.Match(split.[i])
+                                        let m = scriptAssignmentPattern.Match(split.[i])
                                         if m.Success then
                                             result <- Some (m.Groups.[1].Value)
                                 result
@@ -1004,7 +1098,6 @@ module LanguageFeatures =
                                         |> Array.toList
                                         |> Some
 
-                        let valuePattern = System.Text.RegularExpressions.Regex(@"value\s*:\s*([^|\s]+)\|")
                         let m = valuePattern.Match(line.Substring(0, searchEnd))
 
                         match scriptValueNameCompletions () with
@@ -1361,7 +1454,7 @@ module LanguageFeatures =
                         | Some callerEntity ->
                             log (sprintf "completion: found caller '%s'" callerEntity.filepath)
                             // 收集全局变量
-                            let globalVars = getGlobalScriptVariables resourceManager.Api
+                            let globalVars = getGlobalScriptVariables resourceManager.Api resourceManager
 
                             let findScriptLine allowPathDefaults (fileContent: string) (_targetScriptFileName: string) (targetScriptName: string) =
                                 inlineReferences fileContent
@@ -1518,8 +1611,7 @@ module LanguageFeatures =
                             // 如果找不到调用者,提供参数名补全
                             try
                                 let fileContent = rawFileText
-                                let regex = System.Text.RegularExpressions.Regex(@"\$([A-Za-z_][A-Za-z0-9_]*)\$")
-                                let matches = regex.Matches(fileContent)
+                                let matches = scriptedParameterPattern.Matches(fileContent)
                                 let allParams = [ for m in matches -> m.Groups.[1].Value ] |> List.distinct |> List.toArray
                                 log (sprintf "completion: found %d params" allParams.Length)
                                 allParams
@@ -1533,7 +1625,7 @@ module LanguageFeatures =
                         log "completion: missing required info for inline_script"
                         []
                 else
-                    let globalVars = getGlobalScriptVariables resourceManager.Api
+                    let globalVars = getGlobalScriptVariables resourceManager.Api resourceManager
                     
                     let completeWithEntity (completion: CompletionService) (infoOpt: InfoService option) (e: Entity) =
                         match infoOpt with
@@ -1713,11 +1805,7 @@ module LanguageFeatures =
                         let line = split.[lineIdx]
                         // Match: inline_script = { script = path/to/script ... }
                         // Use \bscript (word boundary) to avoid matching the "script" inside "inline_script"
-                        let scriptPattern = System.Text.RegularExpressions.Regex(@"\bscript\s*=\s*([^\s}|]+)")
-                        let inlinePattern = System.Text.RegularExpressions.Regex(@"inline_script\s*=")
                         // Brace-less form: inline_script = path/to/script
-                        let inlineDirectPattern =
-                            System.Text.RegularExpressions.Regex(@"inline_script\s*=\s*([^\s{}|]+)")
 
                         let resolveScriptPath (scriptPath: string) =
                             let scriptPath = scriptPath.Trim().Trim('"')
@@ -1750,8 +1838,7 @@ module LanguageFeatures =
                                     if l.StartsWith("#") then
                                         scan (lineIdx - 1) braceDepth maxDepth
                                     else
-                                        let openBraces = l.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                                        let closeBraces = l.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                                        let struct (openBraces, closeBraces) = countBraces l
                                         let braceDelta = openBraces - closeBraces
 
                                         if
@@ -1771,16 +1858,16 @@ module LanguageFeatures =
                         let scriptPathOpt =
                             if line.TrimStart().StartsWith("#") then
                                 None
-                            elif inlinePattern.IsMatch(line) then
+                            elif inlineScriptKeyPattern.IsMatch(line) then
                                 // Single-line block form, or the brace-less direct form
-                                let m = scriptPattern.Match(line)
+                                let m = scriptAssignmentNoPipePattern.Match(line)
                                 if m.Success then
                                     Some m.Groups.[1].Value
                                 else
-                                    let dm = inlineDirectPattern.Match(line)
+                                    let dm = inlineScriptDirectHoverPattern.Match(line)
                                     if dm.Success then Some dm.Groups.[1].Value else None
                             else
-                                let m = scriptPattern.Match(line)
+                                let m = scriptAssignmentNoPipePattern.Match(line)
                                 if m.Success && isInsideInlineScriptBlock () then
                                     Some m.Groups.[1].Value
                                 else
@@ -2109,7 +2196,7 @@ module LanguageFeatures =
             if lineIdx >= 0 && lineIdx < split.Length then
                 let line = split.[lineIdx]
                 // Only show evaluated expressions when hovering on the "script = ..." key in the block
-                if not (System.Text.RegularExpressions.Regex(@"\bscript\s*=").IsMatch(line)) then
+                if not (scriptKeyPattern.IsMatch(line)) then
                     None
                 else
                     // Search upward for inline_script block
@@ -2121,14 +2208,13 @@ module LanguageFeatures =
                 let line = split.[lineIdx]
                 let col = pos.Column
                 let curLineUpToCursor = if col <= line.Length then line.Substring(0, col) else line
-                braceDepth <- curLineUpToCursor.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
-                braceDepth <- braceDepth - (curLineUpToCursor.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length)
+                let struct (currentOpens, currentCloses) = countBraces curLineUpToCursor
+                braceDepth <- currentCloses - currentOpens
 
                 i <- lineIdx
                 while i >= 0 && foundScript.IsNone do
                     let l = split.[i]
-                    let opens = l.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                    let closes = l.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                    let struct (opens, closes) = countBraces l
                     braceDepth <- braceDepth + closes - opens
 
                     if braceDepth <= 0 && l.Contains("inline_script") then
@@ -2141,19 +2227,17 @@ module LanguageFeatures =
                             if lineIdx >= split.Length then lineIdx - 1
                             else
                                 let lineText = split.[lineIdx]
-                                let opens = lineText.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                                let closes = lineText.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                                let struct (opens, closes) = countBraces lineText
                                 let newDepth = currentDepth + opens - closes
                                 if newDepth <= 0 then lineIdx
                                 else findBlockEnd (lineIdx + 1) newDepth
                         
-                        let initialOpens = split.[i].ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
+                        let struct (initialOpens, _) = countBraces split.[i]
                         let endBlockIdx = if initialOpens > 0 then findBlockEnd (i + 1) initialOpens else i
 
-                        let kvPattern = System.Text.RegularExpressions.Regex(@"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("".*?""|[^\s{}#]+)")
 
                         for j = i to endBlockIdx do
-                            let m = kvPattern.Match(split.[j])
+                            let m = keyValuePattern.Match(split.[j])
                             if m.Success then
                                 let key = m.Groups.[1].Value
                                 let mutable value = m.Groups.[2].Value
@@ -2204,13 +2288,10 @@ module LanguageFeatures =
                                         else System.IO.File.ReadAllText(scriptFile)
                                     let scriptLines = scriptContent.Split('\n')
                                     // Extract all @[...] expressions from the script
-                                    let exprPattern = System.Text.RegularExpressions.Regex(@"@\[([^\]]+)\]")
-                                    let exprMatches = exprPattern.Matches(scriptContent)
+                                    let exprMatches = expressionBlockPattern.Matches(scriptContent)
 
                                     if exprMatches.Count > 0 then
                                         let varValues = getVarValues()
-                                        let paramPattern = System.Text.RegularExpressions.Regex(@"\$([A-Za-z0-9_]+)(?:\|[^$]*)?\$")
-                                        let varRefPattern = System.Text.RegularExpressions.Regex(@"@([A-Za-z_][A-Za-z0-9_]*)")
 
                                         let results =
                                             exprMatches
@@ -2238,7 +2319,7 @@ module LanguageFeatures =
 
                                                 // Collect @variable values used in this expression
                                                 let varRefs =
-                                                    varRefPattern.Matches(exprContent)
+                                                    variableReferencePattern.Matches(exprContent)
                                                     |> Seq.cast<System.Text.RegularExpressions.Match>
                                                     |> Seq.choose (fun vm ->
                                                         let varName = "@" + vm.Groups.[1].Value
@@ -2250,7 +2331,7 @@ module LanguageFeatures =
 
                                                 // Collect $PARAM$ values used in this expression
                                                 let paramRefs =
-                                                    paramPattern.Matches(exprContent)
+                                                    expressionParameterPattern.Matches(exprContent)
                                                     |> Seq.cast<System.Text.RegularExpressions.Match>
                                                     |> Seq.choose (fun pm ->
                                                         let paramName = pm.Groups.[1].Value
@@ -2262,7 +2343,7 @@ module LanguageFeatures =
 
                                                 // Substitute parameters
                                                 let instantiated =
-                                                    paramPattern.Matches(exprContent)
+                                                    expressionParameterPattern.Matches(exprContent)
                                                     |> Seq.cast<System.Text.RegularExpressions.Match>
                                                     |> Seq.fold (fun (expr: string) pm ->
                                                         let paramName = pm.Groups.[1].Value
@@ -2272,7 +2353,7 @@ module LanguageFeatures =
 
                                                 // Substitute @variables for display
                                                 let fullySubstituted =
-                                                    varRefPattern.Matches(instantiated)
+                                                    variableReferencePattern.Matches(instantiated)
                                                     |> Seq.cast<System.Text.RegularExpressions.Match>
                                                     |> Seq.fold (fun (expr: string) vm ->
                                                         let varName = "@" + vm.Groups.[1].Value
@@ -2333,8 +2414,7 @@ module LanguageFeatures =
                     let exprContent = line.Substring(lastOpen + prefixLen, closeIdx - lastOpen - prefixLen).Trim()
 
                     // Check if expression contains $PARAM$ placeholders
-                    let paramPattern = System.Text.RegularExpressions.Regex(@"\$([A-Za-z0-9_]+)(?:\|[^$]*)?\$")
-                    let paramMatches = paramPattern.Matches(exprContent)
+                    let paramMatches = expressionParameterPattern.Matches(exprContent)
 
                     let varValues = getVarValues()
 
@@ -2349,13 +2429,12 @@ module LanguageFeatures =
                         let mutable i = lineIdx
                         // First, count closing braces on current line up to cursor
                         let curLineUpToCursor = if col <= line.Length then line.Substring(0, col) else line
-                        braceDepth <- curLineUpToCursor.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
-                        braceDepth <- braceDepth - (curLineUpToCursor.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length)
+                        let struct (currentOpens, currentCloses) = countBraces curLineUpToCursor
+                        braceDepth <- currentCloses - currentOpens
                         i <- lineIdx - 1
                         while i >= 0 && not foundInlineScript do
                             let l = split.[i]
-                            let opens = l.ToCharArray() |> Array.filter (fun c -> c = '{') |> Array.length
-                            let closes = l.ToCharArray() |> Array.filter (fun c -> c = '}') |> Array.length
+                            let struct (opens, closes) = countBraces l
                             braceDepth <- braceDepth + closes - opens
                             if braceDepth <= 0 then
                                 // We're at the opening brace level - check if this is inline_script
@@ -2369,17 +2448,15 @@ module LanguageFeatures =
                             // Now collect all key = value pairs between the inline_script braces
                             // Re-scan from the inline_script line downward to current line
                             let startLine = i + 2  // i was decremented one extra time
-                            let kvPattern = System.Text.RegularExpressions.Regex(@"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\s{}#]+)")
                             for j = startLine to lineIdx do
                                 let l = split.[j].Trim()
                                 // Skip script = xxx line
                                 if not (l.StartsWith("script")) then
-                                    let m = kvPattern.Match(split.[j])
+                                    let m = bareKeyValuePattern.Match(split.[j])
                                     if m.Success then
                                         paramMap <- paramMap |> Map.add m.Groups.[1].Value m.Groups.[2].Value
                         paramMap
 
-                    let varRefPattern = System.Text.RegularExpressions.Regex(@"@([A-Za-z_][A-Za-z0-9_]*)")
 
                     // Extract the field context from the current line (e.g., "min = @[...]" → "min")
                     let lineContext =
@@ -2389,7 +2466,7 @@ module LanguageFeatures =
 
                     // Collect @variable values used in this expression
                     let varRefs =
-                        varRefPattern.Matches(exprContent)
+                        variableReferencePattern.Matches(exprContent)
                         |> Seq.cast<System.Text.RegularExpressions.Match>
                         |> Seq.choose (fun vm ->
                             let varName = "@" + vm.Groups.[1].Value
@@ -2415,7 +2492,7 @@ module LanguageFeatures =
 
                         // Substitute @variables for display
                         let fullySubstituted =
-                            varRefPattern.Matches(instantiated)
+                            variableReferencePattern.Matches(instantiated)
                             |> Seq.cast<System.Text.RegularExpressions.Match>
                             |> Seq.fold (fun (expr: string) vm ->
                                 let varName = "@" + vm.Groups.[1].Value

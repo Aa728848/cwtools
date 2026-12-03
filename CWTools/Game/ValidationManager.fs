@@ -91,9 +91,21 @@ module ScriptedParamsSnapshot =
     /// that was updated or removed since the snapshot was last refreshed,
     /// keeping the whole-workspace build amortised O(changed files).
     let refreshFile (res: IResourceAPI<'T>) (lu: Lookup) (snap: ScriptedParamsSnapshot) (filepath: string) : ScriptedParamsSnapshot =
+        // Most edited files own no scripted-effect/trigger/value node. Map.filter
+        // still copies the whole immutable map even when nothing changes, so
+        // probe first and return the original map on the common path.
         let removeNodesForFile (nodes: Map<string * string, Node>) =
-            nodes |> Map.filter (fun _ n -> n.Position.FileName <> filepath)
-        let addNodesForFile (lu: Lookup) (typeName: string) (nodes: Map<string * string, Node>) (entitiesByFile: Map<string, Entity>) =
+            if nodes |> Map.exists (fun _ n -> n.Position.FileName = filepath) then
+                nodes |> Map.filter (fun _ n -> n.Position.FileName <> filepath)
+            else
+                nodes
+
+        let addNodesForFile
+            (lu: Lookup)
+            (typeName: string)
+            (nodes: Map<string * string, Node>)
+            (entityForFile: Entity option)
+            =
             lu.typeDefInfo
             |> Map.tryFind typeName
             |> Option.defaultValue [||]
@@ -101,12 +113,13 @@ module ScriptedParamsSnapshot =
                 if se.range.FileName <> filepath then
                     acc
                 else
-                    match entitiesByFile |> Map.tryFind filepath |> Option.bind (fun e -> findNodeInEntity e se.range) with
+                    match entityForFile |> Option.bind (fun e -> findNodeInEntity e se.range) with
                     | Some node -> Map.add (se.id, se.range.FileName) node acc
                     | None -> acc) (removeNodesForFile nodes)
         match res.GetEntityByFilePath filepath with
         | Some struct (e, _) when e.overwrite <> Overwrite.Overwritten ->
             let entitiesByFile = snap.entitiesByFile |> Map.add filepath e
+            let entityForFile = Some e
             let localVariables = variablesInEntity e
             let globalVarValues =
                 if isScriptedVariablesPath e then
@@ -119,9 +132,9 @@ module ScriptedParamsSnapshot =
             { entitiesByFile = entitiesByFile
               fileLocalVariables = snap.fileLocalVariables |> Map.add filepath localVariables
               globalVarValues = globalVarValues
-              scriptedEffectNodes = addNodesForFile lu "scripted_effect" snap.scriptedEffectNodes entitiesByFile
-              scriptedTriggerNodes = addNodesForFile lu "scripted_trigger" snap.scriptedTriggerNodes entitiesByFile
-              scriptValueNodes = addNodesForFile lu "script_value" snap.scriptValueNodes entitiesByFile }
+              scriptedEffectNodes = addNodesForFile lu "scripted_effect" snap.scriptedEffectNodes entityForFile
+              scriptedTriggerNodes = addNodesForFile lu "scripted_trigger" snap.scriptedTriggerNodes entityForFile
+              scriptValueNodes = addNodesForFile lu "script_value" snap.scriptValueNodes entityForFile }
         | _ ->
             let entitiesByFile = snap.entitiesByFile |> Map.remove filepath
             { entitiesByFile = entitiesByFile

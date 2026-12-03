@@ -70,17 +70,31 @@ type InfoService
     let extendedConfigMetadata = defaultArg extendedConfigMetadata ExtendedConfigMetadata.empty
     let scopeContextOverride = defaultArg scopeContextOverride (fun _ _ -> None)
 
-    // Index TypeRules by name (case-insensitive, preserving entry order) so the
-    // per-node info hot path does not re-filter the full rules array.
+    // The repository's custom string == is OrdinalIgnoreCase, not reference
+    // equality. Index TypeRules with the same comparer and preserve entry order
+    // so the per-node info hot paths stop filtering the full rules array.
     let typeRulesByName =
-        rootRules.TypeRules
-        |> Array.fold
-            (fun (m: Map<string, _>) (name, rules) ->
-                let key = name.ToLowerInvariant()
-                match Map.tryFind key m with
-                | Some existing -> Map.add key (Array.append existing [| rules |]) m
-                | None -> Map.add key [| rules |] m)
-            Map.empty
+        let index = Dictionary<string, _ array>(StringComparer.OrdinalIgnoreCase)
+
+        for name, rules in rootRules.TypeRules do
+            match index.TryGetValue name with
+            | true, existing -> index.[name] <- Array.append existing [| rules |]
+            | _ -> index.[name] <- [| rules |]
+
+        index
+
+    let typeRulesForName (name: string) =
+        match typeRulesByName.TryGetValue name with
+        | true, rules -> rules
+        | _ -> [||]
+
+    let typeRulesByTypeDefinition =
+        let index = Dictionary<TypeDefinition, _>(HashIdentity.Reference :> IEqualityComparer<TypeDefinition>)
+
+        for typedef in typedefs do
+            index.[typedef] <- typeRulesForName typedef.name
+
+        index
 
     let applyScopeContextOverride (node: IClause) (context: ScopeContext) =
         let overrideInput =
@@ -488,14 +502,13 @@ type InfoService
                     None
 
         let resultForType (child: Node option) (typedef: TypeDefinition) =
-            let typeRules =
-                rootRules.TypeRules |> Array.filter (fun (name, _) -> name == typedef.name)
+            let typeRules = typeRulesForName typedef.name
 
             match child with
             | Some c ->
                 match typeRules, typedef.type_per_file with
-                | [| (n, (NodeRule(l, rs), o)) |], false -> foldAtPosSkipRoot rs o typedef typedef.skipRootKey acc c
-                | [| (n, (NodeRule(l, rs), o)) |], true ->
+                | [| (NodeRule(l, rs), o) |], false -> foldAtPosSkipRoot rs o typedef typedef.skipRootKey acc c
+                | [| (NodeRule(l, rs), o) |], true ->
                     Some(
                         singleInfoService
                             fNode
@@ -511,7 +524,7 @@ type InfoService
                 | _ -> None
             | None ->
                 match typeRules with
-                | [| (n, (NodeRule(l, rs), o)) |] ->
+                | [| (NodeRule(l, rs), o) |] ->
                     Some(
                         singleInfoService
                             fNode
@@ -598,11 +611,7 @@ type InfoService
                 |> List.tryFind (fun t -> FieldValidatorsHelper.CheckPathDir(t.pathOptions, entity.logicalpath))
             with
             | Some c, Some typedef ->
-                let typerules =
-                    rootRules.TypeRules
-                    |> Array.choose (function
-                        | name, r when name == typedef.name -> Some r
-                        | _ -> None)
+                let typerules = typeRulesForName typedef.name
 
                 let typeruleOptions =
                     match typerules |> Array.tryHead with
@@ -834,11 +843,7 @@ type InfoService
                 |> List.tryFind (fun t -> FieldValidatorsHelper.CheckPathDir(t.pathOptions, entity.logicalpath))
             with
             | Some c, Some typedef ->
-                let typerules =
-                    rootRules.TypeRules
-                    |> Array.choose (function
-                        | name, r when name == typedef.name -> Some r
-                        | _ -> None)
+                let typerules = typeRulesForName typedef.name
 
                 let typeruleOptions =
                     match typerules |> Array.tryHead with
@@ -1055,9 +1060,9 @@ type InfoService
             (fun a (c: Node) ->
                 let ctx =
                     let typerules =
-                        match Map.tryFind (typedef.name.ToLowerInvariant()) typeRulesByName with
-                        | Some rules -> rules :> seq<_>
-                        | None -> Seq.empty
+                        match typeRulesByTypeDefinition.TryGetValue typedef with
+                        | true, rules -> rules :> seq<_>
+                        | _ -> Seq.empty
                     let typeruleOptions =
                         match typerules |> Seq.tryHead with
                         | Some(NodeRule(SpecificField(SpecificValue x), rs), o) when
@@ -1103,13 +1108,12 @@ type InfoService
                     acc
 
         let infoServiceBase (n: Node) acc (t: TypeDefinition) =
-            let typerules =
-                rootRules.TypeRules |> Array.filter (fun (name, _) -> name == t.name)
+            let typerules = typeRulesForName t.name
 
             match typerules, t.type_per_file with
-            | [| (_, (NodeRule(_, rs), o)) |], false ->
+            | [| (NodeRule(_, rs), o) |], false ->
                 n.Nodes |> Seq.fold (infoServiceSkipRoot rs o t t.skipRootKey) acc
-            | [| (_, (NodeRule(_, rs), o)) |], true -> infoServiceSkipRoot rs o t t.skipRootKey acc n
+            | [| (NodeRule(_, rs), o) |], true -> infoServiceSkipRoot rs o t t.skipRootKey acc n
             | _ -> acc
 
         pathFilteredTypes |> List.fold (infoServiceBase node) acc

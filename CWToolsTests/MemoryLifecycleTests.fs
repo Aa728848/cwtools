@@ -308,3 +308,13 @@ let forceRecomputeLazyLifecycleTests =
             | None -> failwith "game should expose ForceRecomputeStats"
         }
     ]
+
+[<Tests>]
+let braceCountingTests =
+    testList "raw brace counting" [
+        test "counts braces without interpreting quotes or comments" {
+            Expect.equal (LanguageFeatures.countBraces "{}") (struct (1, 1)) "one open and one close"
+            Expect.equal (LanguageFeatures.countBraces "\"{}\" # }") (struct (1, 2)) "quotes and comments remain raw characters"
+            Expect.equal (LanguageFeatures.countBraces "") (struct (0, 0)) "empty text has no braces"
+        }
+    ]

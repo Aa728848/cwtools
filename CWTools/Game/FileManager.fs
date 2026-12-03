@@ -61,9 +61,9 @@ module Files =
             else
                 [||]
 
-        let isVanillaDirectory (workspaceDir: WorkspaceDirectory) =
+        let isVanillaDirectory (dirs: (string * string) array) =
             let dir =
-                allDirsBelowRoot workspaceDir
+                dirs
                 |> Array.tryFind (fun (_, folder) ->
                     folder == gameDirName
                     || folder == "game"
@@ -78,6 +78,10 @@ module Files =
             dir.IsSome
 
         let classifyDirectory (workspaceDir: WorkspaceDirectory) =
+            // classifyDirectory used to enumerate the whole tree once through
+            // isVanillaDirectory and again inside getMultipleModDirectory.
+            // The constructor runs for every workspace root, so share one scan.
+            let dirs = allDirsBelowRoot workspaceDir
             let checkFolderLooksLikeGameFolder =
                 (fun (f: string) ->
                     let f = Path.GetFileName f in
@@ -101,7 +105,7 @@ module Files =
                     )
 
                 let modFolder =
-                    allDirsBelowRoot workspaceDir
+                    dirs
                     |> Array.tryFind (fun (_, folder) -> folder == "mod" || folder == "mods")
 
                 match modFolder with
@@ -132,7 +136,7 @@ module Files =
                 foundAnyFolders
 
             let result: DirectoryType =
-                if isVanillaDirectory workspaceDir then
+                if isVanillaDirectory dirs then
                     DirectoryType.Vanilla
                 elif checkIsGameFolder workspaceDir then
                     DirectoryType.Mod
@@ -295,10 +299,10 @@ module Files =
                 )
             | _ -> None
         //File.ReadAllText(filepath, encoding
-        let allFilesByPath (workspaceDir: ExpandedWorkspaceDirectory) =
-            let globs = ignoreGlobList |> Array.map Glob.Parse
+        let ignoreGlobs = ignoreGlobList |> Array.map Glob.Parse
 
-            let excludeGlobTest (path: string) = globs |> Array.exists _.IsMatch(path)
+        let allFilesByPath (workspaceDir: ExpandedWorkspaceDirectory) =
+            let excludeGlobTest (path: string) = ignoreGlobs |> Array.exists _.IsMatch(path)
 
             let getAllFiles (modInfo: ModInfo) =
                 //log "%A" path
@@ -345,7 +349,10 @@ module Files =
             zippedDirectories |> Array.collect zippedDirToResourceInputs
 
         let doesWorkspaceContainVanillaDirectory =
-            rootDirectories |> Array.exists isVanillaDirectory
+            // dirType was already resolved by classifyDirectory above; do not
+            // repeat a recursive directory enumeration just to answer this.
+            expandedRootDirectories
+            |> Array.exists (fun rd -> rd.dirType = DirectoryType.Vanilla)
 
         let getScopeForPath (path: string) =
             let path = path.Replace('\\', '/')

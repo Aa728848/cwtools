@@ -1277,8 +1277,23 @@ type RuleValidationService
 
         applyNodeRule true context options (SpecificField(SpecificValue rootId)) rules node OK
 
-    let rootTypeDefs = typedefs |> List.filter (fun td -> td.type_per_file)
-    let normalTypeDefs = typedefs |> List.filter (fun td -> td.type_per_file |> not)
+    let typeRulesFor (typedef: TypeDefinition) =
+        match Map.tryFind (typedef.name.ToLowerInvariant()) typeRulesByName with
+        | Some rules -> rules
+        | None -> [||]
+
+    // Resolve each definition's type rules once at service construction. The
+    // per-node validator otherwise repeated ToLowerInvariant plus a Map lookup
+    // for every root clause.
+    let rootTypeDefs =
+        typedefs
+        |> List.filter (fun td -> td.type_per_file)
+        |> List.map (fun td -> td, typeRulesFor td)
+
+    let normalTypeDefs =
+        typedefs
+        |> List.filter (fun td -> td.type_per_file |> not)
+        |> List.map (fun td -> td, typeRulesFor td)
 
     let validate ((path, root): string * Node) =
         let skiprootkey (skipRootKey: SkipRootKey) (n: IClause) =
@@ -1287,12 +1302,8 @@ type RuleValidationService
             | AnyKey -> true
             | MultipleKeys(keys, shouldMatch) -> (keys |> List.exists ((==) n.Key)) <> (not shouldMatch)
 
-        let inner (typedefs: TypeDefinition list) (node: IClause) =
-            let validateType (typedef: TypeDefinition) (n: IClause) =
-                let typerules =
-                    match Map.tryFind (typedef.name.ToLowerInvariant()) typeRulesByName with
-                    | Some rules -> rules :> seq<_>
-                    | None -> Seq.empty
+        let inner (typedefs: (TypeDefinition * _) list) (node: IClause) =
+            let validateType ((typedef: TypeDefinition), typerules) (n: IClause) =
                 let filterKey =
                     match n with
                     | :? ValueClause as vc -> vc.FirstKey |> Option.defaultValue "clause"
@@ -1375,11 +1386,7 @@ type RuleValidationService
                         OK
                 | _ -> OK
 
-            let pathFilteredTypes =
-                typedefs
-                |> List.filter (fun t -> FieldValidatorsHelper.CheckPathDir(t.pathOptions, path))
-
-            let rec validateTypeSkipRoot (t: TypeDefinition) (skipRootKeyStack: SkipRootKey list) (n: IClause) =
+            let rec validateTypeSkipRoot ((t: TypeDefinition), typerules) (skipRootKeyStack: SkipRootKey list) (n: IClause) =
                 let prefixKey =
                     match n with
                     | :? Node as n -> n.KeyPrefix
@@ -1388,19 +1395,29 @@ type RuleValidationService
                 match skipRootKeyStack with
                 | [] ->
                     if FieldValidators.typekeyfilter t n.Key prefixKey then
-                        validateType t n
+                        validateType (t, typerules) n
                     else
                         OK
                 | head :: tail ->
                     if skiprootkey head n then
-                        n.Clauses <&!&> validateTypeSkipRoot t tail
+                        n.Clauses <&!&> validateTypeSkipRoot (t, typerules) tail
                     else
                         OK
 
-            pathFilteredTypes <&!&> (fun t -> validateTypeSkipRoot t t.skipRootKey node)
+            typedefs <&!&> (fun ((t, typerules)) -> validateTypeSkipRoot (t, typerules) t.skipRootKey node)
 
-        let res = (root.Clauses <&!&> inner normalTypeDefs)
-        let rootres = (inner rootTypeDefs root)
+        // The logical path is fixed for one entity. Compute the two filtered
+        // typedef lists once instead of re-filtering every root clause.
+        let normalPathTypes =
+            normalTypeDefs
+            |> List.filter (fun (t, _) -> FieldValidatorsHelper.CheckPathDir(t.pathOptions, path))
+
+        let rootPathTypes =
+            rootTypeDefs
+            |> List.filter (fun (t, _) -> FieldValidatorsHelper.CheckPathDir(t.pathOptions, path))
+
+        let res = (root.Clauses <&!&> inner normalPathTypes)
+        let rootres = (inner rootPathTypes root)
         res <&&> rootres
 
 
