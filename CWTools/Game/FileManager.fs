@@ -305,28 +305,30 @@ module Files =
             let excludeGlobTest (path: string) = ignoreGlobs |> Array.exists _.IsMatch(path)
 
             let getAllFiles (modInfo: ModInfo) =
-                //log "%A" path
-                scriptFolders
-                |> Array.map (
-                    (fun folder -> modInfo.name, Path.GetFullPath(Path.Combine(modInfo.path, folder)))
-                    >> (fun (scope, folder) ->
-                        scope,
-                        folder,
-                        (if Directory.Exists folder then
-                             Directory.GetFiles(folder, "*", SearchOption.AllDirectories)
-                         else
-                             [||]))
-                )
-                |> Array.collect (fun (scope, _, files) -> files |> Array.map (fun f -> scope, f))
-                |> Array.distinct
-                |> Array.filter (fun (_, f) -> f |> excludeGlobTest |> not)
+                // Enumerate once per script folder and deduplicate while walking.
+                // The previous map/collect/distinct/filter chain materialised three
+                // intermediate arrays over every file in a large mod.
+                let seen = System.Collections.Generic.HashSet<struct (string * string)>()
+                let results = ResizeArray<struct (string * string)>()
+
+                for folder in scriptFolders do
+                    let fullFolder = Path.GetFullPath(Path.Combine(modInfo.path, folder))
+
+                    if Directory.Exists fullFolder then
+                        for file in Directory.EnumerateFiles(fullFolder, "*", SearchOption.AllDirectories) do
+                            let key = struct (modInfo.name, file)
+
+                            if seen.Add key && not (excludeGlobTest file) then
+                                results.Add key
+
+                results.ToArray()
 
             let allFiles =
                 duration
                     (fun _ ->
                         PSeq.map getAllFiles (allFoldersInWorkspaceDir workspaceDir)
                         |> PSeq.collect id
-                        |> PSeq.choose (fun (scope, fn) ->
+                        |> PSeq.choose (fun struct (scope, fn) ->
                             (fileToResourceInput
                                 workspaceDir.normalisedPath
                                 workspaceDir.normalisedPath.Length

@@ -25,7 +25,10 @@ type ScriptedParamsSnapshot =
       globalVarValues: Map<string, string>
       scriptedEffectNodes: Map<string * string, Node>
       scriptedTriggerNodes: Map<string * string, Node>
-      scriptValueNodes: Map<string * string, Node> }
+      scriptValueNodes: Map<string * string, Node>
+      scriptedEffectNodesByFile: Map<string, Map<string * string, Node>>
+      scriptedTriggerNodesByFile: Map<string, Map<string * string, Node>>
+      scriptValueNodesByFile: Map<string, Map<string * string, Node>> }
 
 module ScriptedParamsSnapshot =
     let private variablesInEntity (e: Entity) =
@@ -55,6 +58,33 @@ module ScriptedParamsSnapshot =
                 | None -> None
         findChild entity.entity
 
+    let private groupNodesByFile (nodes: Map<string * string, Node>) =
+        nodes
+        |> Map.toSeq
+        |> Seq.groupBy (fun ((_, filepath), _) -> filepath)
+        |> Seq.map (fun (filepath, entries) -> filepath, Map.ofSeq entries)
+        |> Map.ofSeq
+
+    let private nodesForFile
+        (lu: Lookup)
+        (typeName: string)
+        (filepath: string)
+        (entityForFile: Entity option)
+        =
+        match entityForFile with
+        | None -> Map.empty
+        | Some e ->
+            lu.typeDefInfo
+            |> Map.tryFind typeName
+            |> Option.defaultValue [||]
+            |> Array.choose (fun se ->
+                if se.range.FileName <> filepath then
+                    None
+                else
+                    findNodeInEntity e se.range
+                    |> Option.map (fun node -> (se.id, se.range.FileName), node))
+            |> Map.ofArray
+
     let private definitionNodes (lu: Lookup) (typeName: string) (entitiesByFile: Map<string, Entity>) =
         lu.typeDefInfo
         |> Map.tryFind typeName
@@ -80,69 +110,121 @@ module ScriptedParamsSnapshot =
             |> Seq.collect (variablesInEntity >> Map.toSeq)
             |> Seq.distinctBy fst
             |> Map.ofSeq
+        let scriptedEffectNodes = definitionNodes lu "scripted_effect" entitiesByFile
+        let scriptedTriggerNodes = definitionNodes lu "scripted_trigger" entitiesByFile
+        let scriptValueNodes = definitionNodes lu "script_value" entitiesByFile
+
         { entitiesByFile = entitiesByFile
           fileLocalVariables = fileLocalVariables
           globalVarValues = globalVarValues
-          scriptedEffectNodes = definitionNodes lu "scripted_effect" entitiesByFile
-          scriptedTriggerNodes = definitionNodes lu "scripted_trigger" entitiesByFile
-          scriptValueNodes = definitionNodes lu "script_value" entitiesByFile }
+          scriptedEffectNodes = scriptedEffectNodes
+          scriptedTriggerNodes = scriptedTriggerNodes
+          scriptValueNodes = scriptValueNodes
+          scriptedEffectNodesByFile = groupNodesByFile scriptedEffectNodes
+          scriptedTriggerNodesByFile = groupNodesByFile scriptedTriggerNodes
+          scriptValueNodesByFile = groupNodesByFile scriptValueNodes }
 
     /// Re-extract one changed file. Called before validation for every file
     /// that was updated or removed since the snapshot was last refreshed,
     /// keeping the whole-workspace build amortised O(changed files).
     let refreshFile (res: IResourceAPI<'T>) (lu: Lookup) (snap: ScriptedParamsSnapshot) (filepath: string) : ScriptedParamsSnapshot =
-        // Most edited files own no scripted-effect/trigger/value node. Map.filter
-        // still copies the whole immutable map even when nothing changes, so
-        // probe first and return the original map on the common path.
-        let removeNodesForFile (nodes: Map<string * string, Node>) =
-            if nodes |> Map.exists (fun _ n -> n.Position.FileName = filepath) then
-                nodes |> Map.filter (fun _ n -> n.Position.FileName <> filepath)
-            else
-                nodes
+        // The per-file index identifies exactly the keys owned by this file, so a
+        // re-extract removes/inserts O(nodes in that file) instead of copying the
+        // three whole-workspace maps for every changed path.
+        let removeNodesForFile
+            (nodes: Map<string * string, Node>)
+            (nodesByFile: Map<string, Map<string * string, Node>>)
+            =
+            match nodesByFile |> Map.tryFind filepath with
+            | Some oldNodes ->
+                let withoutOld =
+                    oldNodes |> Map.fold (fun acc key _ -> Map.remove key acc) nodes
 
-        let addNodesForFile
-            (lu: Lookup)
+                withoutOld, Map.remove filepath nodesByFile
+            | None -> nodes, nodesByFile
+
+        let upsertNodesForFile
             (typeName: string)
             (nodes: Map<string * string, Node>)
+            (nodesByFile: Map<string, Map<string * string, Node>>)
             (entityForFile: Entity option)
             =
-            lu.typeDefInfo
-            |> Map.tryFind typeName
-            |> Option.defaultValue [||]
-            |> Array.fold (fun acc se ->
-                if se.range.FileName <> filepath then
-                    acc
+            let newNodes = nodesForFile lu typeName filepath entityForFile
+
+            let oldNodes =
+                nodesByFile |> Map.tryFind filepath |> Option.defaultValue Map.empty
+
+            let withoutOld =
+                oldNodes |> Map.fold (fun acc key _ -> Map.remove key acc) nodes
+
+            let updated =
+                newNodes |> Map.fold (fun acc key node -> Map.add key node acc) withoutOld
+
+            let updatedByFile =
+                if newNodes.IsEmpty then
+                    Map.remove filepath nodesByFile
                 else
-                    match entityForFile |> Option.bind (fun e -> findNodeInEntity e se.range) with
-                    | Some node -> Map.add (se.id, se.range.FileName) node acc
-                    | None -> acc) (removeNodesForFile nodes)
+                    Map.add filepath newNodes nodesByFile
+
+            updated, updatedByFile
+
         match res.GetEntityByFilePath filepath with
         | Some struct (e, _) when e.overwrite <> Overwrite.Overwritten ->
             let entitiesByFile = snap.entitiesByFile |> Map.add filepath e
             let entityForFile = Some e
             let localVariables = variablesInEntity e
+
             let globalVarValues =
                 if isScriptedVariablesPath e then
                     let oldVars =
                         snap.fileLocalVariables |> Map.tryFind filepath |> Option.defaultValue Map.empty
-                    let withoutOld = oldVars |> Map.fold (fun acc k _ -> Map.remove k acc) snap.globalVarValues
-                    localVariables |> Map.fold (fun acc k v -> Map.add k v acc) withoutOld
+
+                    let withoutOldOpen =
+                        oldVars |> Map.fold (fun acc k _ -> Map.remove k acc) snap.globalVarValues
+
+                    localVariables |> Map.fold (fun acc k v -> Map.add k v acc) withoutOldOpen
                 else
                     snap.globalVarValues
+
+            let scriptedEffectNodes, scriptedEffectNodesByFile =
+                upsertNodesForFile "scripted_effect" snap.scriptedEffectNodes snap.scriptedEffectNodesByFile entityForFile
+
+            let scriptedTriggerNodes, scriptedTriggerNodesByFile =
+                upsertNodesForFile "scripted_trigger" snap.scriptedTriggerNodes snap.scriptedTriggerNodesByFile entityForFile
+
+            let scriptValueNodes, scriptValueNodesByFile =
+                upsertNodesForFile "script_value" snap.scriptValueNodes snap.scriptValueNodesByFile entityForFile
+
             { entitiesByFile = entitiesByFile
               fileLocalVariables = snap.fileLocalVariables |> Map.add filepath localVariables
               globalVarValues = globalVarValues
-              scriptedEffectNodes = addNodesForFile lu "scripted_effect" snap.scriptedEffectNodes entityForFile
-              scriptedTriggerNodes = addNodesForFile lu "scripted_trigger" snap.scriptedTriggerNodes entityForFile
-              scriptValueNodes = addNodesForFile lu "script_value" snap.scriptValueNodes entityForFile }
+              scriptedEffectNodes = scriptedEffectNodes
+              scriptedTriggerNodes = scriptedTriggerNodes
+              scriptValueNodes = scriptValueNodes
+              scriptedEffectNodesByFile = scriptedEffectNodesByFile
+              scriptedTriggerNodesByFile = scriptedTriggerNodesByFile
+              scriptValueNodesByFile = scriptValueNodesByFile }
         | _ ->
             let entitiesByFile = snap.entitiesByFile |> Map.remove filepath
+
+            let scriptedEffectNodes, scriptedEffectNodesByFile =
+                removeNodesForFile snap.scriptedEffectNodes snap.scriptedEffectNodesByFile
+
+            let scriptedTriggerNodes, scriptedTriggerNodesByFile =
+                removeNodesForFile snap.scriptedTriggerNodes snap.scriptedTriggerNodesByFile
+
+            let scriptValueNodes, scriptValueNodesByFile =
+                removeNodesForFile snap.scriptValueNodes snap.scriptValueNodesByFile
+
             { entitiesByFile = entitiesByFile
               fileLocalVariables = snap.fileLocalVariables |> Map.remove filepath
               globalVarValues = snap.globalVarValues
-              scriptedEffectNodes = removeNodesForFile snap.scriptedEffectNodes
-              scriptedTriggerNodes = removeNodesForFile snap.scriptedTriggerNodes
-              scriptValueNodes = removeNodesForFile snap.scriptValueNodes }
+              scriptedEffectNodes = scriptedEffectNodes
+              scriptedTriggerNodes = scriptedTriggerNodes
+              scriptValueNodes = scriptValueNodes
+              scriptedEffectNodesByFile = scriptedEffectNodesByFile
+              scriptedTriggerNodesByFile = scriptedTriggerNodesByFile
+              scriptValueNodesByFile = scriptValueNodesByFile }
 
 type LookupFileValidator<'T when 'T :> ComputedData> =
     Files.FileManager -> RuleValidationService option -> Lookup -> FileValidator<'T>

@@ -114,10 +114,38 @@ module LanguageFeatures =
     let private variableReferencePattern =
         System.Text.RegularExpressions.Regex(@"@([A-Za-z_][A-Za-z0-9_]*)")
 
+    let private inlineReferencePattern =
+        System.Text.RegularExpressions.Regex(
+            @"(?:\binline_script\s*=\s*(?:""([^""]+)""|([^\s{}]+))|\bscript\s*=\s*(?:""([^""]+)""|([^\s{}]+)))",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        )
+
+    let private scriptValueMarkerPattern =
+        System.Text.RegularExpressions.Regex(
+            @"value:([-A-Za-z0-9_.@/]+)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        )
+
+    [<Literal>]
+    let internal DynamicRegexCacheMaxEntries = 128
+
+    let private dynamicRegexCache =
+        ConcurrentDictionary<struct (string * System.Text.RegularExpressions.RegexOptions), System.Text.RegularExpressions.Regex>()
+
+    let private getOrCreateDynamicRegex pattern options =
+        let key = struct (pattern, options)
+        match dynamicRegexCache.TryGetValue key with
+        | true, regex -> regex
+        | _ ->
+            if dynamicRegexCache.Count >= DynamicRegexCacheMaxEntries then
+                dynamicRegexCache.Clear()
+            dynamicRegexCache.GetOrAdd(key, fun _ -> System.Text.RegularExpressions.Regex(pattern, options))
+
     let clearCompletionEntityCache () =
         completionEntityCache.Clear()
         infoEntityCache.Clear()
         globalScriptVariablesCache.Clear()
+        dynamicRegexCache.Clear()
 
     let clearTypeReferenceIndexCache () =
         typeReferenceIndexCache.Clear()
@@ -1289,11 +1317,6 @@ module LanguageFeatures =
                         // search for the target's basename can select unrelated definitions
                         // (for example a button-effect key containing the same words), which
                         // then gives completion the wrong caller grammar.
-                        let inlineReferencePattern =
-                            System.Text.RegularExpressions.Regex(
-                                @"(?:\binline_script\s*=\s*(?:""([^""]+)""|([^\s{}]+))|\bscript\s*=\s*(?:""([^""]+)""|([^\s{}]+)))",
-                                System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-
                         let inlineReferences (fileContent: string) =
                             fileContent.Split('\n')
                             |> Seq.mapi (fun lineIndex line -> lineIndex, line.TrimEnd('\r'))
@@ -1319,9 +1342,9 @@ module LanguageFeatures =
 
                                 try
                                     let regex =
-                                        System.Text.RegularExpressions.Regex(
-                                            "^" + System.Text.RegularExpressions.Regex.Escape(regexStr).Replace(@"\.\+", ".+") + "$",
-                                            System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                                        getOrCreateDynamicRegex
+                                            ("^" + System.Text.RegularExpressions.Regex.Escape(regexStr).Replace(@"\.\+", ".+") + "$")
+                                            System.Text.RegularExpressions.RegexOptions.IgnoreCase
 
                                     regex.IsMatch(normTarget)
                                 with ex ->
@@ -1941,13 +1964,7 @@ module LanguageFeatures =
 
                             if scriptValueDefinitions.Length = 0 then None
                             else
-                                let pattern =
-                                    System.Text.RegularExpressions.Regex(
-                                        @"value:([-A-Za-z0-9_.@/]+)",
-                                        System.Text.RegularExpressions.RegexOptions.IgnoreCase
-                                    )
-
-                                pattern.Matches(line)
+                                scriptValueMarkerPattern.Matches(line)
                                 |> Seq.cast<System.Text.RegularExpressions.Match>
                                 |> Seq.tryPick (fun m ->
                                     let startIdx = m.Index

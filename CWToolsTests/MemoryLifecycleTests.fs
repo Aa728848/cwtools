@@ -7,8 +7,13 @@ open System.Threading.Tasks
 open Expecto
 open TestHelpers
 open LogCaptureTest
+open CWTools.Common
+open CWTools.Common.STLConstants
 open CWTools.Games
 open CWTools.Games.Stellaris
+open CWTools.Parser
+open CWTools.Process
+open CWTools.Utilities.Position
 
 let private cacheValue = Map.ofList [ "effect", [ "param" ] ]
 
@@ -316,5 +321,114 @@ let braceCountingTests =
             Expect.equal (LanguageFeatures.countBraces "{}") (struct (1, 1)) "one open and one close"
             Expect.equal (LanguageFeatures.countBraces "\"{}\" # }") (struct (1, 2)) "quotes and comments remain raw characters"
             Expect.equal (LanguageFeatures.countBraces "") (struct (0, 0)) "empty text has no braces"
+        }
+    ]
+
+type private ScriptedVariableResource(initial: Entity list) =
+    let entities = ResizeArray<struct (Entity * Lazy<STLComputedData>)>()
+    let mutable allEntitiesCalls = 0
+
+    do
+        for entity in initial do
+            entities.Add(struct (entity, lazy (Unchecked.defaultof<STLComputedData>)))
+
+    member _.AllEntitiesCalls = allEntitiesCalls
+
+    member _.Replace(entity: Entity option) =
+        entities.Clear()
+        match entity with
+        | Some value -> entities.Add(struct (value, lazy (Unchecked.defaultof<STLComputedData>)))
+        | None -> ()
+
+    interface IResourceAPI<STLComputedData> with
+        member _.UpdateFiles = fun _ -> failwith "not used"
+        member _.UpdateFile = fun _ -> failwith "not used"
+        member _.RemoveFile = fun _ -> failwith "not used"
+        member _.PrepareRemoveFiles _ = failwith "not used"
+        member _.CommitRemoveFiles _ = failwith "not used"
+        member _.GetResources = fun () -> []
+        member _.ValidatableFiles = fun () -> []
+        member _.AllEntities =
+            fun () ->
+                allEntitiesCalls <- allEntitiesCalls + 1
+                entities :> seq<_>
+        member _.ValidatableEntities = fun () -> []
+        member _.ForceRecompute() = ()
+        member _.ForceDynamicParameterData(_, _) = 0
+        member _.ForceDynamicParameterDataForFiles _ = 0
+        member _.ForceRulesDataGenerate() = ()
+        member _.GetInlineScriptCallers _ = []
+        member _.RefreshInlineScriptCallers _ = []
+        member _.PrepareInlineScriptCallers _ = None
+        member _.CommitInlineScriptCallers _ = false
+        member _.GetFileNames = fun () -> Seq.empty
+        member _.GetEntityByFilePath path =
+            entities
+            |> Seq.tryFind (fun struct (e, _) -> e.filepath = path)
+
+let private scriptedVariableEntity (text: string) =
+    let filepath = "common/scripted_variables/cache-test.txt"
+    match CKParser.parseString text filepath with
+    | FParsec.CharParsers.Success(statements, _, _) ->
+        let node = STLProcess.shipProcess.ProcessNode () "root" range.Zero statements
+        { filepath = filepath
+          logicalpath = filepath
+          rawEntity = node
+          entity = node
+          validate = true
+          entityType = EntityType.Other
+          overwrite = Overwrite.No }
+    | FParsec.CharParsers.Failure(error, _, _) -> failwith error
+
+[<Tests>]
+let globalScriptVariableCacheInvalidationTests =
+    testList "global script variable cache invalidation" [
+        test "edit delete and reload invalidate the same manager" {
+            LanguageFeatures.clearCompletionEntityCache ()
+            let resource = ScriptedVariableResource([ scriptedVariableEntity "@alpha = 1" ])
+            let identity = box resource
+            let read () =
+                LanguageFeatures.getGlobalScriptVariables (resource :> IResourceAPI<STLComputedData>) identity
+
+            let first = read ()
+            Expect.contains first "@alpha" "initial scan must see the first variable"
+            Expect.equal resource.AllEntitiesCalls 1 "first read scans once"
+
+            resource.Replace(Some(scriptedVariableEntity "@beta = 1"))
+            ResourceManagerEager.nextResource () |> ignore
+            let edited = read ()
+            Expect.contains edited "@beta" "edit must expose the new variable"
+            Expect.isFalse (List.contains "@alpha" edited) "edit must not retain the old variable"
+
+            resource.Replace(None)
+            ResourceManagerEager.nextResource () |> ignore
+            Expect.isEmpty (read ()) "deletion must clear the cached variables"
+
+            resource.Replace(Some(scriptedVariableEntity "@gamma = 1"))
+            ResourceManagerEager.nextResource () |> ignore
+            let reloaded = read ()
+            Expect.contains reloaded "@gamma" "reload must expose the new variable"
+            Expect.isFalse (List.contains "@alpha" reloaded) "reload must not retain the old variable"
+        }
+
+        test "different managers at the same epoch stay isolated" {
+            LanguageFeatures.clearCompletionEntityCache ()
+            let firstResource = ScriptedVariableResource([ scriptedVariableEntity "@first = 1" ])
+            let secondResource = ScriptedVariableResource([ scriptedVariableEntity "@second = 1" ])
+
+            let first =
+                LanguageFeatures.getGlobalScriptVariables
+                    (firstResource :> IResourceAPI<STLComputedData>)
+                    (box firstResource)
+
+            let second =
+                LanguageFeatures.getGlobalScriptVariables
+                    (secondResource :> IResourceAPI<STLComputedData>)
+                    (box secondResource)
+
+            Expect.contains first "@first" "first manager must see its own variable"
+            Expect.isFalse (List.contains "@second" first) "first manager must not see the second manager"
+            Expect.contains second "@second" "second manager must see its own variable"
+            Expect.isFalse (List.contains "@first" second) "second manager must not see the first manager"
         }
     ]
