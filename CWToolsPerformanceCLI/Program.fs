@@ -47,15 +47,23 @@ let getTestMode (results: ParseResults<PerformanceArgs>) =
 let runPerfTest testName testFunc =
     try
         printfn $"Running %s{testName}..."
+        let allocatedBefore = GC.GetTotalAllocatedBytes true
         let result = testFunc ()
-        let memoryAlloc = GC.GetTotalAllocatedBytes true
+        let allocatedBytes = GC.GetTotalAllocatedBytes true - allocatedBefore
+        let peakWorkingSetBytes = Process.GetCurrentProcess().PeakWorkingSet64
         printfn $"✓ %s{testName} completed successfully"
 
         printfn
-            "  Elapsed: %dms, Errors: %d, Memory Allocated: %s"
+            "  Elapsed: %dms, Errors: %d, Allocated: %s, Peak Working Set: %s"
             result.ElapsedMilliseconds
             result.ErrorCount
-            (ByteSize.FromBytes(float memoryAlloc).ToString("MiB", CultureInfo.InvariantCulture))
+            (ByteSize.FromBytes(float allocatedBytes).ToString("MiB", CultureInfo.InvariantCulture))
+            (ByteSize.FromBytes(float peakWorkingSetBytes).ToString("MiB", CultureInfo.InvariantCulture))
+
+        printfn "  ElapsedMs: %d" result.ElapsedMilliseconds
+        printfn "  Errors: %d" result.ErrorCount
+        printfn "  AllocatedBytes: %d" allocatedBytes
+        printfn "  PeakWorkingSetBytes: %d" peakWorkingSetBytes
 
         0
     with ex ->
