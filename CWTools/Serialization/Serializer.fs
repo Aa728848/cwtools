@@ -39,28 +39,116 @@ let mkPickler (resolver: IPicklerResolver) =
 
     Pickler.FromPrimitives(reader, writer)
 
-let mkConcurrentDictionaryPickler<'a, 'b> (resolver: IPicklerResolver) =
-    let dictionaryPickler = resolver.Resolve<KeyValuePair<_, _>[]>()
+let private mkConcurrentDictionaryPicklerWith<'a, 'b> (comparer: IEqualityComparer<'a> option) (resolver: IPicklerResolver) =
+    let dictionaryPickler = resolver.Resolve<KeyValuePair<'a, 'b>[]>()
 
     let writer (w: WriteState) (dict: ConcurrentDictionary<'a, 'b>) =
         dictionaryPickler.Write w "value" (dict.ToArray())
 
     let reader (r: ReadState) =
-        let v = dictionaryPickler.Read r "value" in new ConcurrentDictionary<_, _>(v)
+        let v = dictionaryPickler.Read r "value"
+        let concurrency = max 256 (Environment.ProcessorCount * 16)
+        match comparer with
+        | Some cmp -> new ConcurrentDictionary<'a, 'b>(concurrency, v, cmp)
+        | None -> new ConcurrentDictionary<'a, 'b>(concurrency, v, EqualityComparer<'a>.Default)
 
     Pickler.FromPrimitives(reader, writer)
+
+let mkConcurrentDictionaryPickler<'a, 'b> (resolver: IPicklerResolver) =
+    mkConcurrentDictionaryPicklerWith<'a, 'b> None resolver
 
 let registry = new CustomPicklerRegistry()
 do registry.RegisterFactory mkPickler
 do registry.RegisterFactory mkConcurrentDictionaryPickler<int, string>
 do registry.RegisterFactory mkConcurrentDictionaryPickler<int, StringMetadata>
-do registry.RegisterFactory mkConcurrentDictionaryPickler<string, StringTokens>
+// Explicit StringComparer.Ordinal is required on .NET 10 so StringResourceManager
+// can call GetAlternateLookup<ReadOnlySpan<char>>() after .cwb deserialization.
+do registry.RegisterFactory (mkConcurrentDictionaryPicklerWith<string, StringTokens> (Some StringComparer.Ordinal))
 registry.DeclareSerializable<FParsec.Position>()
 #nowarn "8989"
 let picklerCache = PicklerCache.FromCustomPicklerRegistry registry
 
 let binarySerializer =
     FsPickler.CreateBinarySerializer(picklerResolver = picklerCache)
+
+/// Binary schema version for `.cwb` (resource cache) and `.cwv` (metadata cache).
+/// v3 introduces an 8-byte header (`CWB\0` / `CWV\0` + uint32 LE version) and upgrades
+/// `Position.range` to a 128-bit (16-byte) struct with 31-bit FileIndex, 22-bit lines,
+/// 21-bit columns, saturating clamp, and FileIndex-aware equality (INV-18 / INV-18b).
+[<Literal>]
+let currentCacheFormatVersion = 3
+
+let private cwbMagic = [| 0x43uy; 0x57uy; 0x42uy; 0x00uy |] // ASCII "CWB\0"
+let private cwvMagic = [| 0x43uy; 0x57uy; 0x56uy; 0x00uy |] // ASCII "CWV\0"
+
+[<Literal>]
+let private cacheHeaderLength = 8
+
+let private wrapVersionedPayload (magic: byte array) (version: int) (payload: byte array) : byte array =
+    let output = Array.zeroCreate<byte> (cacheHeaderLength + payload.Length)
+    Buffer.BlockCopy(magic, 0, output, 0, 4)
+    let v = uint32 version
+    output.[4] <- byte (v &&& 0xFFu)
+    output.[5] <- byte ((v >>> 8) &&& 0xFFu)
+    output.[6] <- byte ((v >>> 16) &&& 0xFFu)
+    output.[7] <- byte ((v >>> 24) &&& 0xFFu)
+    Buffer.BlockCopy(payload, 0, output, cacheHeaderLength, payload.Length)
+    output
+
+let private validateVersionedHeader (magic: byte array) (expectedVersion: int) (kindLabel: string) (sourceName: string) (bytes: byte array) =
+    let hasMagic =
+        bytes.Length >= cacheHeaderLength
+        && bytes.[0] = magic.[0]
+        && bytes.[1] = magic.[1]
+        && bytes.[2] = magic.[2]
+        && bytes.[3] = magic.[3]
+
+    if not hasMagic then
+        raise (
+            InvalidDataException(
+                sprintf
+                    "Incompatible legacy %s cache '%s': missing v%d binary header (upgraded 128-bit range with 31-bit FileIndex). Please rebuild the vanilla cache."
+                    kindLabel
+                    sourceName
+                    expectedVersion
+            )
+        )
+
+    let foundVersion =
+        uint32 bytes.[4]
+        ||| (uint32 bytes.[5] <<< 8)
+        ||| (uint32 bytes.[6] <<< 16)
+        ||| (uint32 bytes.[7] <<< 24)
+
+    if foundVersion <> uint32 expectedVersion then
+        raise (
+            InvalidDataException(
+                sprintf
+                    "Incompatible %s cache '%s': found format v%u, expected v%d. Please rebuild the vanilla cache."
+                    kindLabel
+                    sourceName
+                    foundVersion
+                    expectedVersion
+            )
+        )
+
+let internal serializeCachedResourceData (data: CachedResourceData) : byte array =
+    binarySerializer.Pickle data
+    |> wrapVersionedPayload cwbMagic currentCacheFormatVersion
+
+let internal deserializeCachedResourceData (sourceName: string) (bytes: byte array) : CachedResourceData =
+    validateVersionedHeader cwbMagic currentCacheFormatVersion ".cwb" sourceName bytes
+    use ms = new MemoryStream(bytes, cacheHeaderLength, bytes.Length - cacheHeaderLength, false)
+    binarySerializer.Deserialize<CachedResourceData>(ms)
+
+let internal serializeCachedMetadata (data: CachedRuleMetadata) : byte array =
+    binarySerializer.Pickle data
+    |> wrapVersionedPayload cwvMagic currentCacheFormatVersion
+
+let internal deserializeCachedMetadata (sourceName: string) (bytes: byte array) : CachedRuleMetadata =
+    validateVersionedHeader cwvMagic currentCacheFormatVersion ".cwv" sourceName bytes
+    use ms = new MemoryStream(bytes, cacheHeaderLength, bytes.Length - cacheHeaderLength, false)
+    binarySerializer.Deserialize<CachedRuleMetadata>(ms)
 
 let assemblyLocation = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location)
 
@@ -192,7 +280,7 @@ let serializeGame<'T when 'T :> ComputedData> (config: GameSerializationConfig<'
           files = files
           stringResourceManager = StringResource.stringManager }
 
-    let pickle = binarySerializer.Pickle data
+    let pickle = serializeCachedResourceData data
     let baseFilename = outputFileName |> Option.defaultValue config.defaultFilename
     let filename = baseFilename + (getExtension compression)
     compressAndWriteToFile compression pickle filename
@@ -263,13 +351,13 @@ let deserialize path =
     match File.Exists path, Path.GetExtension path with
     | true, ".bz2" ->
         let cacheFile = decompress path
-        let cached = binarySerializer.UnPickle<CachedResourceData> cacheFile
+        let cached = deserializeCachedResourceData path cacheFile
         fileIndexTable <- cached.fileIndexTable
         StringResource.stringManager <- cached.stringResourceManager
         cached.resources, cached.files
     | true, _ ->
         let cacheFile = File.ReadAllBytes(path)
-        let cached = binarySerializer.UnPickle<CachedResourceData> cacheFile
+        let cached = deserializeCachedResourceData path cacheFile
         fileIndexTable <- cached.fileIndexTable
         StringResource.stringManager <- cached.stringResourceManager
         cached.resources, cached.files
@@ -280,10 +368,10 @@ let deserializeMetadata path =
         match File.Exists path, Path.GetExtension path with
         | true, ".bz2" ->
             let cacheFile = decompress path
-            binarySerializer.UnPickle<CachedRuleMetadata> cacheFile
+            deserializeCachedMetadata path cacheFile
         | true, _ ->
             let cacheFile = File.ReadAllBytes(path)
-            binarySerializer.UnPickle<CachedRuleMetadata> cacheFile
+            deserializeCachedMetadata path cacheFile
         | false, _ -> failwithf "Cache file %s was specified but does not exist" path
 
     { metadata with
@@ -553,7 +641,7 @@ let serializeMetadata (dir: string, scope: FilesScope, modFilter: string, config
         { data with
             files = Set.union data.files fileListFiles }
 
-    let pickle = binarySerializer.Pickle data
+    let pickle = serializeCachedMetadata data
 
     let filename =
         match outputFileName with

@@ -1436,9 +1436,10 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 // those synthetic Any duplicates. Any produced by the scope-aware pass remains
                 // significant evidence that a target is ambiguous.
                 let scopedExpansionPositions =
-                    scopedEventTargetExpansions
-                    |> Seq.map (fun (position, _) -> position.FileIndex, position.Code)
-                    |> Set.ofSeq
+                    let set = HashSet<range>()
+                    for position, _ in scopedEventTargetExpansions do
+                        set.Add position |> ignore
+                    set
 
                 let referencedExpansions =
                     rawReferencedExpansions
@@ -1448,9 +1449,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         |> List.filter (fun (_, _, scope) ->
                             not (
                                 scope.Equals settings.anyScope
-                                && Set.contains
-                                    (callPosition.FileIndex, callPosition.Code)
-                                    scopedExpansionPositions
+                                && scopedExpansionPositions.Contains callPosition
                             )))
 
                 Seq.append referencedExpansions (scopedEventTargetExpansions |> Seq.map snd)
@@ -1478,10 +1477,10 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     acc)
                 (new ResizeArray<_>())
 
-        let seenExpandedTargets = HashSet<struct (string * int * int64 * byte)>()
+        let seenExpandedTargets = HashSet<struct (string * range * byte)>()
         for _, targets in expandedScriptedData do
             for (tName, tPos, tScope) as item in targets do
-                if seenExpandedTargets.Add(struct (tName, tPos.FileIndex, tPos.Code, tScope.Tag)) then
+                if seenExpandedTargets.Add(struct (tName, tPos, tScope.Tag)) then
                     savedEventTargetResults.Add(item)
 
         lookup.savedEventTargets <- savedEventTargetResults

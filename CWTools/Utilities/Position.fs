@@ -8,6 +8,7 @@ open System
 open System.IO
 open System.Collections.Generic
 open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
 open System.Runtime.Serialization
 open System.Threading
 open Microsoft.FSharp.Core.Printf
@@ -24,42 +25,60 @@ let mask64 m n = (pown64 n) <<< m
 type FileIndex = int32
 
 [<Literal>]
-let columnBitCount = 11
+let columnBitCount = 21
 
 [<Literal>]
-let lineBitCount = 21
+let lineBitCount = 22
+
+let maxColumn = (1 <<< columnBitCount) - 1 // 2,097,151
+
+let maxLine = (1 <<< lineBitCount) - 1 // 4,194,303
+
+[<Literal>]
+let private columnMaskU = 0x1F_FFFFUL
+
+[<Literal>]
+let private lineMaskU = 0x3F_FFFFUL
+
+let inline private clampField (v: int) (hi: int) =
+    if v <= 0 then 0
+    elif v >= hi then hi
+    else v
 
 let posBitCount = lineBitCount + columnBitCount
-let _ = assert (posBitCount <= 32)
-let posColumnMask = mask32 0 columnBitCount
-let lineColumnMask = mask32 columnBitCount lineBitCount
+let _ = assert (posBitCount <= 63)
 
 [<Struct; CustomEquality; NoComparison; IsReadOnly>]
 [<System.Diagnostics.DebuggerDisplay("{Line},{Column}")>]
-type pos(code: int32) =
+type pos(code: int64) =
     new(l, c) =
-        let l = max 0 l
-        let c = max 0 c
-        let p = (c &&& posColumnMask) ||| ((l <<< columnBitCount) &&& lineColumnMask)
+        let l' = clampField l maxLine
+        let c' = clampField c maxColumn
+        let p = int64 ((uint64 c') ||| (uint64 l' <<< columnBitCount))
         pos p
 
-    member p.Line = (int32 (uint32 code >>> columnBitCount))
-    member p.Column = (code &&& posColumnMask)
+    member p.Line = int32 ((uint64 code >>> columnBitCount) &&& lineMaskU)
+    member p.Column = int32 (uint64 code &&& columnMaskU)
 
     member r.Encoding = code
     static member EncodingSize = posBitCount
-    static member Decode(code: int32) : pos = pos code
+    static member Decode(code: int64) : pos = pos code
+
+    member p.Equals(other: pos) = code = other.Encoding
 
     override p.Equals(obj) =
         match obj with
         | :? pos as p2 -> code = p2.Encoding
         | _ -> false
 
-    override p.GetHashCode() = hash code
+    override p.GetHashCode() = code.GetHashCode()
     override p.ToString() = sprintf "(%d,%d)" p.Line p.Column
 
+    interface IEquatable<pos> with
+        member _.Equals(other) = code = other.Encoding
+
 [<Literal>]
-let fileIndexBitCount = 16
+let fileIndexBitCount = 31
 
 [<Literal>]
 let startLineBitCount = lineBitCount
@@ -68,78 +87,56 @@ let startLineBitCount = lineBitCount
 let startColumnBitCount = columnBitCount
 
 [<Literal>]
-let heightBitCount = 20 // If necessary, could probably deduct one or two bits here without ill effect.
+let heightBitCount = lineBitCount
 
 [<Literal>]
 let endColumnBitCount = columnBitCount
 
 [<Literal>]
 let isSyntheticBitCount = 1
-#if DEBUG
-let _ =
-    assert
-        (fileIndexBitCount
-         + startLineBitCount
-         + startColumnBitCount
-         + heightBitCount
-         + endColumnBitCount
-         + isSyntheticBitCount = 64 + 16)
-#endif
+
+// 128-bit (exact 16-byte) symmetric zero-cross-word layout:
+//   codeLo: startLine (22) @ 0 | startColumn (21) @ 22 | endColumn (21) @ 43   = 64 bits
+//   codeHi: fileIndex (31) @ 0 | height      (22) @ 31 | reserved  (10) @ 53 | isSynthetic (1) @ 63 = 64 bits
+[<Literal>]
+let startLineShift = 0
+
+[<Literal>]
+let startColumnShift = 22
+
+[<Literal>]
+let endColumnShift = 43
 
 [<Literal>]
 let fileIndexShift = 0
 
 [<Literal>]
-let startLineShift = 0
-
-[<Literal>]
-let startColumnShift = 21
-
-[<Literal>]
-let heightShift = 32
-
-[<Literal>]
-let endColumnShift = 52
+let heightShift = 31
 
 [<Literal>]
 let isSyntheticShift = 63
 
+[<Literal>]
+let private fileIndexMaskU = 0x7FFF_FFFFUL
 
 [<Literal>]
-let fileIndexMask =
-    0b0000000000000000000000000000000000000000000000000000000000000000L
+let private heightMaskU = 0x3F_FFFFUL
 
 [<Literal>]
-let startLineMask =
-    0b0000000000000000000000000000000000000000000111111111111111111111L
-
-[<Literal>]
-let startColumnMask =
-    0b0000000000000000000000000000000011111111111000000000000000000000L
-
-[<Literal>]
-let heightMask = 0b0000000000001111111111111111111100000000000000000000000000000000L
-
-[<Literal>]
-let endColumnMask =
-    0b0111111111110000000000000000000000000000000000000000000000000000L
-
-[<Literal>]
-let isSyntheticMask =
-    0b1000000000000000000000000000000000000000000000000000000000000000L
+let private isSyntheticMask = System.Int64.MinValue // 1L <<< 63
 
 #if DEBUG
-// let _ = assert (startLineShift   = fileIndexShift   + fileIndexBitCount)
-let _ = assert (startColumnShift = startLineShift + startLineBitCount)
-let _ = assert (heightShift = startColumnShift + startColumnBitCount)
-let _ = assert (endColumnShift = heightShift + heightBitCount)
-let _ = assert (isSyntheticShift = endColumnShift + endColumnBitCount)
-// let _ = assert (fileIndexMask =   mask64 0 fileIndexBitCount)
-let _ = assert (startLineMask = mask64 startLineShift startLineBitCount)
-let _ = assert (startColumnMask = mask64 startColumnShift startColumnBitCount)
-let _ = assert (heightMask = mask64 heightShift heightBitCount)
-let _ = assert (endColumnMask = mask64 endColumnShift endColumnBitCount)
-let _ = assert (isSyntheticMask = mask64 isSyntheticShift isSyntheticBitCount)
+let _ =
+    assert (startLineBitCount + startColumnBitCount + endColumnBitCount = 64)
+    assert (fileIndexBitCount + heightBitCount + isSyntheticBitCount <= 64)
+    assert (startColumnShift = startLineShift + startLineBitCount)
+    assert (endColumnShift = startColumnShift + startColumnBitCount)
+    assert (heightShift = fileIndexShift + fileIndexBitCount)
+    assert (heightShift + heightBitCount <= isSyntheticShift)
+    assert (lineMaskU = uint64 (mask64 0 startLineBitCount))
+    assert (columnMaskU = uint64 (mask64 0 startColumnBitCount))
+    assert (heightMaskU = uint64 (mask64 0 heightBitCount))
+    assert (fileIndexMaskU = uint64 (mask64 0 fileIndexBitCount))
 #endif
 
 [<AbstractClass; Sealed>]
@@ -211,6 +208,8 @@ type FileIndexTable() =
                             res
                         else
                             let n = indexToFileTable.Count in
+                            if n = Int32.MaxValue then
+                                invalidOp "FileIndexTable exceeded maximum capacity (2,147,483,647 unique files)."
                             indexToFileTable.Add(f)
                             fileToIndexTable.[f] <- n
                             n
@@ -233,49 +232,62 @@ type FileIndexTable() =
             indexToFileTable.[n]
         finally
             rwLock.ExitReadLock()
-let maxFileIndex = pown32 fileIndexBitCount
+let maxFileIndex = System.Int32.MaxValue // 2,147,483,647 (31-bit non-negative FileIndex)
 
 // ++GLOBAL MUTABLE STATE
 // WARNING: Global Mutable State, holding a mapping between integers and filenames
 let mutable fileIndexTable = new FileIndexTable()
 
-// If we exceed the maximum number of files we'll start to report incorrect file names
-let fileIndexOfFile f =
-    fileIndexTable.FileToIndex(f) % maxFileIndex
+let fileIndexOfFile f = fileIndexTable.FileToIndex(f)
 
 let fileOfFileIndex n = fileIndexTable.IndexToFile(n)
 
 let mkPos l c = pos (l, c)
 
-/// an 16 bytes struct
-[<Struct; CustomEquality; NoComparison; IsReadOnly>]
+/// Exact 16-byte (128-bit) read-only source span struct:
+///   codeLo: startLine (22) | startColumn (21) | endColumn (21)
+///   codeHi: fileIndex (31) | height (22) | reserved (10) | isSynthetic (1)
+/// All fields saturate on out-of-range inputs so adjacent bitfields can never be corrupted (INV-18).
+/// Equality and hashing include all 128 bits including FileIndex and IsSynthetic (INV-18b).
+[<Struct; CustomEquality; NoComparison; IsReadOnly; StructLayout(LayoutKind.Sequential)>]
 #if DEBUG
 [<System.Diagnostics.DebuggerDisplay("({StartLine},{StartColumn}-{EndLine},{EndColumn}) {FileName} IsSynthetic={IsSynthetic} -> {DebugCode}")>]
 #else
 [<System.Diagnostics.DebuggerDisplay("({StartLine},{StartColumn}-{EndLine},{EndColumn}) {FileName} IsSynthetic={IsSynthetic}")>]
 #endif
-type range(code: int64, fidx: int16) =
-    static member Zero = range (0L, 0s)
+type range(codeLo: int64, codeHi: int64) =
+    static member Zero = range (0L, 0L)
 
     new(fidx, bl, bc, el, ec) =
-        range (
-            (int64 bl <<< startLineShift)
-            ||| (int64 bc <<< startColumnShift)
-            ||| (int64 (el - bl) <<< heightShift)
-            ||| (int64 ec <<< endColumnShift),
-            int16 fidx
-        )
+        let fi' = if fidx <= 0 then 0 else fidx
+        let bl' = clampField bl maxLine
+        let bc' = clampField bc maxColumn
+        let el' = if el <= bl' then bl' elif el >= maxLine then maxLine else el
+        let ec' = clampField ec maxColumn
+        let height' = el' - bl'
+        let lo =
+            int64 (
+                uint64 bl'
+                ||| (uint64 bc' <<< startColumnShift)
+                ||| (uint64 ec' <<< endColumnShift)
+            )
+        let hi =
+            int64 (
+                uint64 fi'
+                ||| (uint64 height' <<< heightShift)
+            )
+        range (lo, hi)
 
     new(fidx, b: pos, e: pos) = range (fidx, b.Line, b.Column, e.Line, e.Column)
 
-    member r.StartLine = int32 ((code &&& startLineMask) >>> startLineShift)
-    member r.StartColumn = int32 ((code &&& startColumnMask) >>> startColumnShift)
-    member r.EndLine = int32 ((code &&& heightMask) >>> heightShift) + r.StartLine
-    member r.EndColumn = int32 ((code &&& endColumnMask) >>> endColumnShift)
-    member r.IsSynthetic = int32 ((code &&& isSyntheticMask) >>> isSyntheticShift) <> 0
+    member _.StartLine = int32 (uint64 codeLo &&& lineMaskU)
+    member _.StartColumn = int32 ((uint64 codeLo >>> startColumnShift) &&& columnMaskU)
+    member r.EndLine = int32 ((uint64 codeHi >>> heightShift) &&& heightMaskU) + r.StartLine
+    member _.EndColumn = int32 (uint64 codeLo >>> endColumnShift)
+    member _.IsSynthetic = codeHi < 0L
     member r.Start = pos (r.StartLine, r.StartColumn)
     member r.End = pos (r.EndLine, r.EndColumn)
-    member r.FileIndex = int32 (fidx)
+    member _.FileIndex = int32 (uint64 codeHi &&& fileIndexMaskU)
     member m.StartRange = range (m.FileIndex, m.Start, m.Start)
     member m.EndRange = range (m.FileIndex, m.End, m.End)
     member r.FileName = fileOfFileIndex r.FileIndex
@@ -293,7 +305,7 @@ type range(code: int64, fidx: int16) =
         with e ->
             e.ToString()
 #endif
-    member r.MakeSynthetic() = range (code ||| isSyntheticMask, fidx)
+    member _.MakeSynthetic() = range (codeLo, codeHi ||| isSyntheticMask)
 
     override r.ToString() =
         sprintf
@@ -308,18 +320,19 @@ type range(code: int64, fidx: int16) =
     member r.ToShortString() =
         sprintf "(%d,%d--%d,%d)" r.StartLine r.StartColumn r.EndLine r.EndColumn
 
-    member r.Code = code
+    member _.CodeLo = codeLo
+    member _.CodeHi = codeHi
 
     override r.Equals(obj) =
         match obj with
         | :? range as r2 -> r.Equals(r2)
         | _ -> false
 
-    override r.GetHashCode() = hash code
-    member r.Equals(other: range) = other.Code = code
+    override _.GetHashCode() = HashCode.Combine(codeLo, codeHi)
+    member _.Equals(other: range) = other.CodeLo = codeLo && other.CodeHi = codeHi
 
     interface IEquatable<range> with
-        member this.Equals(other) = other.Code = code
+        member _.Equals(other) = other.CodeLo = codeLo && other.CodeHi = codeHi
 
 let memoize (keyFunction: 'a -> 'b) (memFunction: 'a -> 'c) =
     let dict = new System.Collections.Concurrent.ConcurrentDictionary<'b, 'c>()

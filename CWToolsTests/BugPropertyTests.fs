@@ -1146,4 +1146,158 @@ let bugDerivedPropertyTests =
                     Expect.equal (trie.Contains probe) (oracle.Contains probe) $"trial {trial}: probe '{probe}' mismatch"
                     Expect.equal (trie.Contains(probe.AsSpan())) (oracle.Contains probe) $"trial {trial}: span probe '{probe}' mismatch"
         }
+
+        test "[INV-18] 128-bit range stays 16 bytes, round-trips 31-bit FileIndex & 21-bit columns, and saturates safely" {
+            Expect.equal (System.Runtime.CompilerServices.Unsafe.SizeOf<range>()) 16 "range struct must remain exactly 16 bytes (zero padding growth)"
+            let boundaryFidx = [| 0; 1; 32767; 32768; 65535; 65536; 1_000_000; Int32.MaxValue |]
+            let boundaryLines = [| 0; 1; 2048; 1_048_576; 2_097_152; maxLine |]
+            let boundaryCols = [| 0; 1; 2047; 2048; 4096; 500_000; maxColumn |]
+            for fi in boundaryFidx do
+                for bl in boundaryLines do
+                    for bc in boundaryCols do
+                        let el = min maxLine (bl + 17)
+                        let ec = boundaryCols.[int ((uint64 bc + uint64 fi) % uint64 boundaryCols.Length)]
+                        let rg = range (fi, bl, bc, el, ec)
+                        Expect.equal rg.FileIndex fi $"FileIndex round-trip failed for {fi}"
+                        Expect.equal rg.StartLine bl $"StartLine round-trip failed for {bl}"
+                        Expect.equal rg.StartColumn bc $"StartColumn round-trip failed for {bc}"
+                        Expect.equal rg.EndLine el $"EndLine round-trip failed for {el}"
+                        Expect.equal rg.EndColumn ec $"EndColumn round-trip failed for {ec}"
+                        Expect.isFalse rg.IsSynthetic "default range must not be synthetic"
+                        let syn = rg.MakeSynthetic()
+                        Expect.isTrue syn.IsSynthetic "MakeSynthetic must set flag"
+                        Expect.equal (syn.FileIndex, syn.StartLine, syn.StartColumn, syn.EndLine, syn.EndColumn) (fi, bl, bc, el, ec) "MakeSynthetic must not corrupt any field"
+                        Expect.equal rg.Start (pos (bl, bc)) "range.Start must match pos"
+                        Expect.equal rg.End (pos (el, ec)) "range.End must match pos"
+
+            // Randomized adversarial / negative / reversed / overflow coordinates: strict saturation, zero cross-field leak
+            let r = System.Random(0x00180018)
+            let clamp v hi = if v <= 0 then 0 elif v >= hi then hi else v
+            let extremeInt () =
+                match r.Next(8) with
+                | 0 -> Int32.MinValue
+                | 1 -> -r.Next(1, 100_000)
+                | 2 -> r.Next(0, 5000)
+                | 3 -> r.Next(32760, 70000)
+                | 4 -> maxColumn + r.Next(1, 100_000)
+                | 5 -> maxLine + r.Next(1, 100_000)
+                | 6 -> Int32.MaxValue
+                | _ -> r.Next(0, Int32.MaxValue)
+            for trial in 1 .. 1000 do
+                let fi, bl, bc, el, ec = extremeInt (), extremeInt (), extremeInt (), extremeInt (), extremeInt ()
+                let rg = range (fi, bl, bc, el, ec)
+                let expFi = if fi <= 0 then 0 else fi
+                let expBl = clamp bl maxLine
+                let expBc = clamp bc maxColumn
+                let expEl = if el <= expBl then expBl elif el >= maxLine then maxLine else el
+                let expEc = clamp ec maxColumn
+                Expect.equal rg.FileIndex expFi $"trial {trial}: FileIndex clamp"
+                Expect.equal rg.StartLine expBl $"trial {trial}: StartLine clamp"
+                Expect.equal rg.StartColumn expBc $"trial {trial}: StartColumn clamp"
+                Expect.equal rg.EndLine expEl $"trial {trial}: EndLine clamp (reversed/overflow)"
+                Expect.equal rg.EndColumn expEc $"trial {trial}: EndColumn clamp"
+                Expect.isFalse rg.IsSynthetic $"trial {trial}: overflow leaked into IsSynthetic"
+                let p = pos (bl, bc)
+                Expect.equal (p.Line, p.Column) (expBl, expBc) $"trial {trial}: pos saturation"
+                Expect.equal (pos.Decode p.Encoding) p $"trial {trial}: pos Encode/Decode round-trip"
+        }
+
+        test "[INV-18b] range.Equals and GetHashCode distinguish FileIndex, coords, and IsSynthetic" {
+            let r = System.Random(0x0018B18B)
+            // Direct regression witness from Stellaris + Kuat Batch 1 (+43 CW999)
+            let w1 = range (1, 1, 0, 9, 1)
+            let w2 = range (2, 1, 0, 9, 1)
+            let w3 = range (65537, 1, 0, 9, 1)
+            Expect.notEqual w1 w2 "identical coords in different files must not be equal"
+            Expect.notEqual w1 w3 "FileIndex differing by 65536 must not alias"
+            Expect.isFalse (w1.Equals w2) "typed Equals must include FileIndex"
+            Expect.isFalse ((w1 :> IEquatable<range>).Equals w2) "IEquatable.Equals must include FileIndex"
+            let set = HashSet<range>()
+            Expect.isTrue (set.Add w1) "add w1"
+            Expect.isTrue (set.Add w2) "add w2"
+            Expect.isTrue (set.Add w3) "add w3"
+            Expect.isTrue (set.Add (w1.MakeSynthetic())) "synthetic flag must be distinct"
+            Expect.equal set.Count 4 "all 4 distinct ranges retained"
+
+            for trial in 1 .. 400 do
+                let fi = r.Next(0, 1_000_000)
+                let bl = r.Next(0, maxLine - 100)
+                let bc = r.Next(0, maxColumn - 10)
+                let el = bl + r.Next(0, 100)
+                let ec = r.Next(0, maxColumn - 10)
+                let baseR = range (fi, bl, bc, el, ec)
+                let sameR = range (fi, bl, bc, el, ec)
+                Expect.equal baseR sameR $"trial {trial}: reflexive/copy equality"
+                Expect.equal (baseR.GetHashCode()) (sameR.GetHashCode()) $"trial {trial}: hash consistency"
+                let mutants =
+                    [ range (fi + 1, bl, bc, el, ec)
+                      range (fi, bl + 1, bc, max (bl + 1) el, ec)
+                      range (fi, bl, bc + 1, el, ec)
+                      range (fi, bl, bc, el + 1, ec)
+                      range (fi, bl, bc, el, ec + 1)
+                      baseR.MakeSynthetic() ]
+                for m in mutants do
+                    Expect.isFalse (baseR.Equals m) $"trial {trial}: mutant must differ"
+                    Expect.isFalse (m.Equals baseR) $"trial {trial}: symmetry"
+        }
+
+        test "[INV-18/CWB-v3] Serializer v3 envelope round-trips 128-bit range & StringResourceManager and rejects legacy caches" {
+            let fiTable = FileIndexTable()
+            let idx0 = fiTable.FileToIndex("events/a.txt")
+            let idx1 = fiTable.FileToIndex("events/b.txt")
+            Expect.equal (idx0, idx1) (0, 1) "FileIndexTable assigns sequential indices"
+
+            let sm = StringResourceManager()
+            let tokA = sm.InternIdentifierToken("alpha_key")
+            let tokB = sm.InternIdentifierToken("Mixed_Case_Value")
+            let bigRange = range (100_000, 3_000_000, 50_000, 3_000_123, 1_500_000)
+            let synRange = bigRange.MakeSynthetic()
+            let rootNode = Node("root", bigRange)
+            rootNode.AllArray <- [| LeafC(Leaf("child", Value.String tokB, synRange, Operator.Equals)) |]
+            let entity : Entity =
+                { filepath = "events/a.txt"
+                  logicalpath = "events/a.txt"
+                  entity = rootNode
+                  rawEntity = rootNode
+                  validate = true
+                  entityType = EntityType.Events
+                  overwrite = Overwrite.No }
+            let data : CachedResourceData =
+                { resources = []
+                  files = [ ("events/a.txt", "root = { child = Mixed_Case_Value }") ]
+                  fileIndexTable = fiTable
+                  stringResourceManager = sm }
+            let bytes = CWTools.Serializer.serializeCachedResourceData data
+            // Verify 8-byte "CWB\0" + uint32 LE version 3 header
+            Expect.equal bytes.[0..3] [| 0x43uy; 0x57uy; 0x42uy; 0x00uy |] "CWB magic header"
+            Expect.equal bytes.[4..7] [| byte CWTools.Serializer.currentCacheFormatVersion; 0uy; 0uy; 0uy |] "CWB v3 LE version"
+            let restored = CWTools.Serializer.deserializeCachedResourceData "memory.cwb" bytes
+            Expect.equal restored.files data.files "files round-trip"
+            Expect.equal (restored.fileIndexTable.IndexToFile 1) "events/b.txt" "FileIndexTable round-trip"
+            Expect.equal (restored.stringResourceManager.GetStringForID tokA.normal) "alpha_key" "StringResourceManager chunk rebuild"
+            // .NET 10 AlternateLookup<ReadOnlySpan<char>> requires StringComparer.Ordinal preserved by pickler
+            let spanTok = restored.stringResourceManager.InternIdentifierSpan("alpha_key".AsSpan())
+            Expect.equal spanTok tokA "InternIdentifierSpan must reuse interned token after deserialization"
+            let freshTok = restored.stringResourceManager.InternIdentifierSpan("post_cwb_v3_token".AsSpan())
+            Expect.equal (restored.stringResourceManager.GetStringForID freshTok.normal) "post_cwb_v3_token" "post-deserialization span intern"
+
+            // Also round-trip a full 128-bit range & Entity directly through binarySerializer
+            let pickledEntity = CWTools.Serializer.binarySerializer.Pickle entity
+            let unpickledEntity = CWTools.Serializer.binarySerializer.UnPickle<Entity> pickledEntity
+            Expect.equal unpickledEntity.entity.Position bigRange "128-bit high-fidx/high-col range exact round-trip"
+            Expect.equal unpickledEntity.entity.Leaves.[0].Position synRange "synthetic 128-bit range exact round-trip"
+
+            // Legacy untagged FsPickler payload (v1/v2), truncated data, wrong version, and wrong magic must fail cleanly
+            let legacyRaw = CWTools.Serializer.binarySerializer.Pickle data
+            Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "legacy.cwb" legacyRaw |> ignore) "legacy raw payload rejected"
+            Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "short.cwb" [| 0x43uy; 0x57uy |] |> ignore) "truncated header rejected"
+            let wrongVer = Array.copy bytes
+            wrongVer.[4] <- 2uy
+            Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "v2.cwb" wrongVer |> ignore) "v2 version rejected"
+            wrongVer.[4] <- 99uy
+            Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "v99.cwb" wrongVer |> ignore) "future version rejected"
+            let wrongMagic = Array.copy bytes
+            wrongMagic.[2] <- 0x56uy // "CWV\0" fed to .cwb reader
+            Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "cwv_as_cwb.cwb" wrongMagic |> ignore) "CWV magic rejected by .cwb reader"
+        }
     ]
