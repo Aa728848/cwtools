@@ -105,10 +105,12 @@ module PdxShaderPreprocessor =
 
     let rec simplify condition =
         match condition with
-        | Not Always -> Never
-        | Not Never -> Always
-        | Not(Not value) -> simplify value
-        | Not value -> Not(simplify value)
+        | Not value ->
+            match simplify value with
+            | Always -> Never
+            | Never -> Always
+            | Not inner -> inner
+            | simplified -> Not simplified
         | And values ->
             let values =
                 values

@@ -39,33 +39,84 @@ module CwtProjectIndex =
 
     /// True when `candidate` is `root` or below it (both normalised).
     let isPathWithin (root: string) (candidate: string) =
-        let r = normalizePath root
-        let c = normalizePath candidate
-        c = r || c.StartsWith(r + "/", StringComparison.Ordinal)
+        if String.IsNullOrWhiteSpace root || String.IsNullOrWhiteSpace candidate then
+            false
+        else
+            let r = normalizePath root
+            let c = normalizePath candidate
+            if r.Length = 0 then
+                candidate.Replace('\\', '/').StartsWith("/", StringComparison.Ordinal)
+            else
+                c = r || c.StartsWith(r + "/", StringComparison.Ordinal)
 
     /// Default bounds (Phase 3 safety: bounded caches, explicit partial state).
     let defaultMaxFiles = 2000
     let defaultMaxFileSizeBytes = 5_000_000L
 
+    let private resolveRealPath (fullPath: string) =
+        let rec resolveExisting (p: string) (suffix: string list) =
+            if File.Exists p then
+                let fi = FileInfo(p)
+                let basePath =
+                    if fi.LinkTarget <> null then
+                        match fi.ResolveLinkTarget(true) with
+                        | null -> p
+                        | t -> t.FullName
+                    else
+                        p
+                // Still inspect parent directory symlinks when leaf itself is not a symlink
+                let parent = Path.GetDirectoryName(basePath)
+                let name = Path.GetFileName(basePath)
+                if String.IsNullOrEmpty parent || String.IsNullOrEmpty name || parent = basePath then
+                    List.fold (fun acc seg -> Path.Combine(acc, seg)) basePath suffix
+                else
+                    resolveExisting parent (name :: suffix)
+            elif Directory.Exists p then
+                let di = DirectoryInfo(p)
+                let basePath =
+                    if di.LinkTarget <> null then
+                        match di.ResolveLinkTarget(true) with
+                        | null -> p
+                        | t -> t.FullName
+                    else
+                        p
+                let parent = Path.GetDirectoryName(basePath)
+                let name = Path.GetFileName(basePath)
+                if String.IsNullOrEmpty parent || String.IsNullOrEmpty name || parent = basePath then
+                    List.fold (fun acc seg -> Path.Combine(acc, seg)) basePath suffix
+                else
+                    let resolvedParent = resolveExisting parent []
+                    List.fold (fun acc seg -> Path.Combine(acc, seg)) (Path.Combine(resolvedParent, name)) suffix
+            else
+                let parent = Path.GetDirectoryName(p)
+                let name = Path.GetFileName(p)
+                if String.IsNullOrEmpty parent || String.IsNullOrEmpty name || parent = p then
+                    List.fold (fun acc seg -> Path.Combine(acc, seg)) p suffix
+                else
+                    resolveExisting parent (name :: suffix)
+        Path.GetFullPath(resolveExisting fullPath [])
+
     /// Resolves an `## inject` source path against a rule root. Rejects
     /// absolute paths and `..` traversal via GetFullPath + containment.
-    /// Symlinked files are resolved to their real target before the check.
+    /// Symlinked files and intermediate directory symlinks are resolved to their
+    /// real target before the containment check.
     let tryResolveInjectSource (ruleRoot: string) (sourcePath: string) =
         try
-            if Path.IsPathRooted(sourcePath)
+            if String.IsNullOrWhiteSpace ruleRoot
+               || String.IsNullOrWhiteSpace sourcePath
+               || Path.IsPathRooted(sourcePath)
                || (sourcePath.Length >= 2 && Char.IsLetter(sourcePath.[0]) && sourcePath.[1] = ':')
                || sourcePath.StartsWith("\\\\", StringComparison.Ordinal) then
                 None
             else
-                let joined = Path.GetFullPath(Path.Combine(ruleRoot, sourcePath))
-                let fi = FileInfo(joined)
-                let resolved =
-                    if fi.Exists && fi.LinkTarget <> null then
-                        let target = fi.ResolveLinkTarget(true)
-                        if target <> null then target.FullName else joined
-                    else
-                        joined
-                if isPathWithin ruleRoot resolved then Some resolved else None
+                let fullRoot = Path.GetFullPath(ruleRoot)
+                let canonicalRoot = resolveRealPath fullRoot
+                let joined = Path.GetFullPath(Path.Combine(fullRoot, sourcePath))
+                if not (isPathWithin fullRoot joined) then
+                    None
+                else
+                    let resolved = resolveRealPath joined
+                    if isPathWithin canonicalRoot resolved then Some resolved else None
         with _ -> None
 
     // ------------------------------------------------------------ symbols
@@ -192,19 +243,30 @@ module CwtProjectIndex =
         let outgoing =
             edges
             |> List.groupBy (fun (from, _, _) -> normalizePath from)
+            |> List.map (fun (k, es) -> k, es |> List.map (fun (_, to_, _) -> to_))
             |> Map.ofList
 
-        let rec hasCycle (current: string) (path: string list) (visited: Set<string>) =
-            let key = normalizePath current
-            if List.contains key path then true
-            elif visited.Contains key then false
-            else
-                let next =
-                    outgoing |> Map.tryFind key |> Option.map (List.map (fun (_, to_, _) -> to_)) |> Option.defaultValue []
-                next |> List.exists (fun n -> hasCycle n (key :: path) (visited.Add key))
+        // Edge (u -> v) lies on a cycle iff u is reachable from v (O(|V|+|E|) per check,
+        // avoiding exponential blowup on diamond DAGs and false positives on lead-in edges).
+        let canReach (startNode: string) (goalNode: string) =
+            let visited = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+            let stack = System.Collections.Generic.Stack<string>()
+            stack.Push(startNode)
+            let mutable found = false
+            while not found && stack.Count > 0 do
+                let cur = stack.Pop()
+                if cur = goalNode then
+                    found <- true
+                elif visited.Add(cur) then
+                    match outgoing |> Map.tryFind cur with
+                    | Some nexts ->
+                        for n in nexts do
+                            if not (visited.Contains n) then stack.Push(n)
+                    | None -> ()
+            found
 
         edges
-        |> Seq.filter (fun (_, target, _) -> hasCycle target [] Set.empty)
+        |> Seq.filter (fun (from, target, _) -> canReach target (normalizePath from))
         |> Seq.map (fun (from, target, range) ->
             from, projectDiagnostic "CWT401" Severity.Error "cwt.injectCycle" [ target ] range)
         |> Seq.toList

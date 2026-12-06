@@ -174,7 +174,10 @@ module internal FieldValidators =
         let originalKey = getOriginalKey ids
 
         // Check if it's a @[...] or @\[...] expression - treat as valid numeric value
-        if (originalKey.StartsWith("@[") || originalKey.StartsWith(@"@\[")) && originalKey.EndsWith("]") then
+        if originalKey.Length >= 3
+           && originalKey.[0] = '@'
+           && originalKey.[originalKey.Length - 1] = ']'
+           && (originalKey.[1] = '[' || (originalKey.[1] = '\\' && originalKey.[2] = '[')) then
             errors
         elif firstCharEqualsAmp ids.lower then
             errors
@@ -246,11 +249,18 @@ module internal FieldValidators =
                     if es.Contains(trimQuoteSpan key) then
                         errors
                     else
-                        let defaultValue = "???"
+                        let sample =
+                            use e = es.StringValues.GetEnumerator()
+                            if e.MoveNext() then e.Current else "???"
+                        let quotedSample =
+                            if sample.IndexOfAny([| '"'; '\\'; '\n'; '\r'; '\t' |]) < 0 then
+                                "\"" + sample + "\""
+                            else
+                                sprintf "%A" sample
 
                         inv
                             (ErrorCodes.ConfigRulesUnexpectedValue
-                                $"Expecting a \"%s{desc}\" value, e.g. %A{es.StringValues |> Seq.tryHead |> Option.defaultValue defaultValue}"
+                                $"Expecting a \"%s{desc}\" value, e.g. %s{quotedSample}"
                                 severity)
                             leafornode
                         <&&&> errors
@@ -498,7 +508,7 @@ module internal FieldValidators =
                 else
                     let suggestion =
                         match newvalue with
-                        | Some v -> NameSuggestion.didYouMean v values.StringValues
+                        | Some v -> NameSuggestion.didYouMeanCached values v values.StringValues
                         | None -> ""
 
                     inv
@@ -640,18 +650,30 @@ module internal FieldValidators =
         | ValueNone -> false
 
     let checkMacroTemplateMatch (value: string) (values: PrefixOptimisedStringSet) =
-        values.StringValues |> Seq.exists (fun templateVar ->
+        let templates = values.MacroTemplates
+        let valueSpan = value.AsSpan()
+        let mutable matched = false
+        let mutable i = 0
+
+        while not matched && i < templates.Count do
+            let templateVar = templates.[i]
             let idx = templateVar.IndexOf('$')
+
             if idx > 0 then
-                value.StartsWith(templateVar.Substring(0, idx), StringComparison.OrdinalIgnoreCase)
+                if valueSpan.StartsWith(templateVar.AsSpan(0, idx), StringComparison.OrdinalIgnoreCase) then
+                    matched <- true
             elif idx = 0 then
                 let lastIdx = templateVar.LastIndexOf('$')
+
                 if lastIdx < templateVar.Length - 1 && lastIdx >= 0 then
-                    value.EndsWith(templateVar.Substring(lastIdx + 1), StringComparison.OrdinalIgnoreCase)
+                    if valueSpan.EndsWith(templateVar.AsSpan(lastIdx + 1), StringComparison.OrdinalIgnoreCase) then
+                        matched <- true
                 else
-                    true
-            else
-                false)
+                    matched <- true
+
+            i <- i + 1
+
+        matched
 
     let checkVariableGetField
         (varMap: FrozenDictionary<_, PrefixOptimisedStringSet>)
@@ -834,7 +856,7 @@ module internal FieldValidators =
                     if
                         condition
                         && value.StartsWith("not(", StringComparison.OrdinalIgnoreCase)
-                        && value.EndsWith(")")
+                        && value.EndsWith(')')
                     then
                         value.Substring(4, value.Length - 5).Trim()
                     else
@@ -1248,34 +1270,32 @@ module internal FieldValidators =
                 | false, true -> key.SplitFirst('^')
                 | _ -> key
 
-            match
-                TryParser.parseDecimalSpan key,
-                TryParser.parseInt64Span key,
-                changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
-            with
-            | _, ValueSome i, _ when isInt && min <= decimal i && max >= decimal i -> errors
-            | ValueSome f, _, _ when (not isInt) && min <= f && max >= f && ((not is32Bit) || (f = Math.Round(f, 3))) ->
+            match TryParser.parseDecimalSpan key, TryParser.parseInt64Span key with
+            | _, ValueSome i when isInt && min <= decimal i && max >= decimal i -> errors
+            | ValueSome f, _ when (not isInt) && min <= f && max >= f && ((not is32Bit) || (f = Math.Round(f, 3))) ->
                 errors
-            | ValueSome f, _, _ when min <= f && max >= f ->
+            | ValueSome f, _ when min <= f && max >= f ->
                 inv ErrorCodes.ConfigRulesVariableTooSmall leafornode <&&&> errors
-            | ValueSome f, _, _ when isInt -> inv ErrorCodes.ConfigRulesVariableIntOnly leafornode <&&&> errors
-            | _, _, VarFound -> errors
-            | _, _, VarNotFound s -> inv (ErrorCodes.ConfigRulesUnsetVariable s) leafornode <&&&> errors
-            | _, _, ScopeResult.WrongScope(command, prevscope, expected, refHint) ->
-                Invalid(
-                    Guid.NewGuid(),
-                    [ inv
-                          (ErrorCodes.ConfigRulesErrorInTarget command (prevscope.ToString()) $"%A{expected}")
-                          leafornode ]
-                )
-            | _, _, NotFound ->
-                if checkMacroTemplateMatch (key.ToString()) varSet then
-                    errors
-                else
-                    inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
+            | ValueSome _, _ when isInt -> inv ErrorCodes.ConfigRulesVariableIntOnly leafornode <&&&> errors
             | _ ->
-                inv (ErrorCodes.CustomError "Expecting a variable, but got a scope" Severity.Information) leafornode
-                <&&&> errors
+                match changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope) with
+                | VarFound -> errors
+                | VarNotFound s -> inv (ErrorCodes.ConfigRulesUnsetVariable s) leafornode <&&&> errors
+                | ScopeResult.WrongScope(command, prevscope, expected, refHint) ->
+                    Invalid(
+                        Guid.NewGuid(),
+                        [ inv
+                              (ErrorCodes.ConfigRulesErrorInTarget command (prevscope.ToString()) $"%A{expected}")
+                              leafornode ]
+                    )
+                | NotFound ->
+                    if checkMacroTemplateMatch (key.ToString()) varSet then
+                        errors
+                    else
+                        inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
+                | _ ->
+                    inv (ErrorCodes.CustomError "Expecting a variable, but got a scope" Severity.Information) leafornode
+                    <&&&> errors
 
     let checkVariableFieldNE
         (linkMap: EffectMap)
@@ -1304,16 +1324,13 @@ module internal FieldValidators =
                 | false, true -> key.SplitFirst('^')
                 | _ -> key
 
-            match
-                TryParser.parseDecimalSpan key,
-                TryParser.parseInt64Span key,
-                changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
-            with
-            | _, ValueSome i, _ -> isInt && min <= decimal i && max >= decimal i
-            | ValueSome f, _, _ -> min <= f && max >= f && ((not is32Bit) || (f = Math.Round(f, 3)))
-            | _, _, VarFound -> true
-            | _, _, VarNotFound _ -> false
-            | _ -> false
+            match TryParser.parseDecimalSpan key, TryParser.parseInt64Span key with
+            | _, ValueSome i -> isInt && min <= decimal i && max >= decimal i
+            | ValueSome f, _ -> min <= f && max >= f && ((not is32Bit) || (f = Math.Round(f, 3)))
+            | _ ->
+                match changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope) with
+                | VarFound -> true
+                | _ -> false
 
     let checkValueScopeField
         (enumsMap: FrozenDictionary<_, string * PrefixOptimisedStringSet>)
@@ -1340,52 +1357,56 @@ module internal FieldValidators =
             | true -> key.AsSpan().SplitFirst('|')
             | _ -> key.AsSpan()
 
-        let scopeResult =
-            changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
-
-        let scopeResult =
-            match scopeResult with
-            | ScopeResult.ValueFound _
-            | ScopeResult.VarFound
-            | ScopeResult.VarNotFound _
-            | ScopeResult.WrongScope _ -> scopeResult
+        if firstCharEqualsAmp ids.lower || key.IndexOf('$') >= 0 then
+            errors
+        else
+            match TryParser.parseDecimalSpan key, TryParser.parseInt64Span key with
+            | _, ValueSome i when isInt && min <= decimal i && max >= decimal i -> errors
+            | ValueSome f, _ when min <= f && max >= f -> errors
             | _ ->
-                tryResolveScopedTriggerValue linkMap valueTriggerMap wildcardLinks varSet changeScope scope key
-                |> Option.defaultValue scopeResult
+                let scopeResult =
+                    changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
 
-        match firstCharEqualsAmp ids.lower || key.IndexOf('$') >= 0, TryParser.parseDecimalSpan key, TryParser.parseInt64Span key, scopeResult with
-        | true, _, _, _ -> errors
-        | _, _, ValueSome i, _ when isInt && min <= decimal i && max >= decimal i -> errors
-        | _, ValueSome f, _, _ when min <= f && max >= f -> errors
-        | _, _, _, VarFound -> errors
-        | _, _, _, VarNotFound s -> inv (ErrorCodes.ConfigRulesUnsetVariable s) leafornode <&&&> errors
-        | _, _, _, ValueFound _ -> errors
-        | _, _, _, ScopeResult.WrongScope(command, prevscope, expected, refHint) ->
-            inv (ErrorCodes.ConfigRulesErrorInTarget command (prevscope.ToString()) $"%A{expected}") leafornode
-            <&&&> errors
-        | _, _, _, NotFound ->
-            let keyText = key.ToString()
+                let scopeResult =
+                    match scopeResult with
+                    | ScopeResult.ValueFound _
+                    | ScopeResult.VarFound
+                    | ScopeResult.VarNotFound _
+                    | ScopeResult.WrongScope _ -> scopeResult
+                    | _ ->
+                        tryResolveScopedTriggerValue linkMap valueTriggerMap wildcardLinks varSet changeScope scope key
+                        |> Option.defaultValue scopeResult
 
-            if keyText.StartsWith("value:", StringComparison.OrdinalIgnoreCase) then
-                let valueName = keyText.Substring("value:".Length)
+                match scopeResult with
+                | VarFound -> errors
+                | VarNotFound s -> inv (ErrorCodes.ConfigRulesUnsetVariable s) leafornode <&&&> errors
+                | ValueFound _ -> errors
+                | ScopeResult.WrongScope(command, prevscope, expected, refHint) ->
+                    inv (ErrorCodes.ConfigRulesErrorInTarget command (prevscope.ToString()) $"%A{expected}") leafornode
+                    <&&&> errors
+                | NotFound ->
+                    let keyText = key.ToString()
 
-                inv
-                    (ErrorCodes.CustomError $"Script value %s{valueName} is not defined" Severity.Error)
-                    leafornode
-                <&&&> errors
-            elif checkMacroTemplateMatch keyText varSet then
-                errors
-            else
-                match enumsMap.TryFind "static_values" with
-                | Some(_, es) ->
-                    if es.Contains(key.Trim('\"')) then
+                    if keyText.StartsWith("value:", StringComparison.OrdinalIgnoreCase) then
+                        let valueName = keyText.Substring("value:".Length)
+
+                        inv
+                            (ErrorCodes.CustomError $"Script value %s{valueName} is not defined" Severity.Error)
+                            leafornode
+                        <&&&> errors
+                    elif checkMacroTemplateMatch keyText varSet then
                         errors
                     else
-                        inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
-                | None -> inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
-        | _ ->
-            inv (ErrorCodes.CustomError "Expecting a variable, but got a scope" Severity.Information) leafornode
-            <&&&> errors
+                        match enumsMap.TryFind "static_values" with
+                        | Some(_, es) ->
+                            if es.Contains(key.Trim('\"')) then
+                                errors
+                            else
+                                inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
+                        | None -> inv ErrorCodes.ConfigRulesExpectedVariableValue leafornode <&&&> errors
+                | _ ->
+                    inv (ErrorCodes.CustomError "Expecting a variable, but got a scope" Severity.Information) leafornode
+                    <&&&> errors
 
     let checkValueScopeFieldNE
         (enumsMap: FrozenDictionary<_, string * PrefixOptimisedStringSet>)
@@ -1403,32 +1424,35 @@ module internal FieldValidators =
         let scope = ctx.scopes
         let key = getOriginalKey ids
 
-        let scopeResult =
-            changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
-
-        let scopeResult =
-            match scopeResult with
-            | ScopeResult.ValueFound _
-            | ScopeResult.VarFound
-            | ScopeResult.VarNotFound _
-            | ScopeResult.WrongScope _ -> scopeResult
+        if firstCharEqualsAmp ids.lower || key.IndexOf('$') >= 0 then
+            true
+        else
+            match TryParser.parseDecimal key, TryParser.parseInt64 key with
+            | _, ValueSome i -> isInt && min <= decimal i && max >= decimal i
+            | ValueSome f, _ -> min <= f && max >= f
             | _ ->
-                tryResolveScopedTriggerValue linkMap valueTriggerMap wildcardLinks varSet changeScope scope (key.AsSpan())
-                |> Option.defaultValue scopeResult
+                let scopeResult =
+                    changeScope.Invoke(false, true, linkMap, valueTriggerMap, wildcardLinks, varSet, key, scope)
 
-        match firstCharEqualsAmp ids.lower || key.IndexOf('$') >= 0, TryParser.parseDecimal key, TryParser.parseInt64 key, scopeResult with
-        | true, _, _, _ -> true
-        | _, _, ValueSome i, _ -> isInt && min <= decimal i && max >= decimal i
-        | _, ValueSome f, _, _ -> min <= f && max >= f
-        | _, _, _, VarFound -> true
-        | _, _, _, VarNotFound s -> false
-        | _, _, _, ValueFound _ -> true
-        | _, _, _, NotFound ->
-            match enumsMap.TryFind "static_values" with
-            | Some(_, es) -> es.Contains(trimQuoteSpan key)
-            | None -> false
+                let scopeResult =
+                    match scopeResult with
+                    | ScopeResult.ValueFound _
+                    | ScopeResult.VarFound
+                    | ScopeResult.VarNotFound _
+                    | ScopeResult.WrongScope _ -> scopeResult
+                    | _ ->
+                        tryResolveScopedTriggerValue linkMap valueTriggerMap wildcardLinks varSet changeScope scope (key.AsSpan())
+                        |> Option.defaultValue scopeResult
 
-        | _ -> false
+                match scopeResult with
+                | VarFound -> true
+                | VarNotFound _ -> false
+                | ValueFound _ -> true
+                | NotFound ->
+                    match enumsMap.TryFind "static_values" with
+                    | Some(_, es) -> es.Contains(trimQuoteSpan key)
+                    | None -> false
+                | _ -> false
 
     let checkAliasValueKeysField
         (aliasKeyList: Collections.Map<string, HashSet<StringToken>>)
@@ -1473,7 +1497,7 @@ module internal FieldValidators =
             let metadata = (stringManager.GetMetadataForID keyIDs.lower)
             if metadata.startsWithSquareBracket then
                 let keyStr = stringManager.GetStringForIDs keyIDs
-                if keyStr.StartsWith("[[") && keyStr.Contains("]") then
+                if keyStr.StartsWith("[[", StringComparison.Ordinal) && keyStr.IndexOf(']') >= 0 then
                     let prefixEnd = keyStr.IndexOf(']')
                     if prefixEnd >= 0 && prefixEnd + 1 < keyStr.Length then
                         stringManager.InternIdentifierToken (keyStr.Substring(prefixEnd + 1))
@@ -1673,7 +1697,7 @@ module internal FieldValidators =
             let metadata = (stringManager.GetMetadataForID keyIDs.lower)
             if metadata.startsWithSquareBracket then
                 let keyStr = stringManager.GetStringForIDs keyIDs
-                if keyStr.StartsWith("[[") && keyStr.Contains("]") then
+                if keyStr.StartsWith("[[", StringComparison.Ordinal) && keyStr.IndexOf(']') >= 0 then
                     let prefixEnd = keyStr.IndexOf(']')
                     if prefixEnd >= 0 && prefixEnd + 1 < keyStr.Length then
                         stringManager.InternIdentifierToken (keyStr.Substring(prefixEnd + 1))

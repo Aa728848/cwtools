@@ -29,7 +29,7 @@ module internal RuleValidationHelpers =
         let keyIds = leaf.KeyId
         let metadata = stringManager.GetMetadataForID keyIds.lower
         let hasConditionalPrefix =
-            metadata.startsWithSquareBracket && key.StartsWith("[[") && key.Contains("]")
+            metadata.startsWithSquareBracket && key.StartsWith("[[", StringComparison.Ordinal) && key.IndexOf(']') >= 0
 
         if not hasConditionalPrefix then
             key, keyIds, leaf
@@ -227,6 +227,21 @@ type RuleValidationService
         | LeafRule _
         | LeafValueRule _ -> rule, options
 
+    let forbiddenQuotedRulesCache =
+        System.Collections.Concurrent.ConcurrentDictionary<NewRule array, System.Collections.Concurrent.ConcurrentDictionary<string list, NewRule array>>(HashIdentity.Reference)
+
+    let inheritForbiddenQuotedRules (forbidden: string list) (rules: NewRule array) =
+        if forbidden.IsEmpty then
+            rules
+        else
+            let byForbidden =
+                forbiddenQuotedRulesCache.GetOrAdd(
+                    rules,
+                    fun _ -> System.Collections.Concurrent.ConcurrentDictionary<string list, NewRule array>()
+                )
+
+            byForbidden.GetOrAdd(forbidden, fun f -> rules |> Array.map (inheritForbiddenQuotedValues f))
+
     let dynamicTypePrefixValues (prefixField: string) (clause: IClause) =
         let inline cleanPrefixValue (value: string) =
             let value = value.Trim('"')
@@ -354,45 +369,56 @@ type RuleValidationService
         let severity =
             nodeSeverity
             |> Option.defaultValue (if ctx.warningOnly then Severity.Warning else Severity.Error)
-        // TODO: Memoize expanded rules depending  on ctx.subtypes ad rules?
-        let noderules, leafrules, leafvaluerules, valueclauserules, nodeSpecificDict, leafSpecificDict =
-            memoizeRules rules ctx.subtypes
+        let compiledRules = memoizeRules rules ctx.subtypes
+        let allChildren = startNode.AllArray
+        let childCount = allChildren.Length
 
-        // 检查当前节点的子元素中是否包含宏/参数模式
-        // 包括完整的 $PARAM$ 键和嵌入式参数（如 event_target:wg_crisis$CURRENT$_country）
-        let hasConditionalBranch =
-            startNode.LeafValues |> Seq.exists (fun lv ->
-                let text = lv.ValueText
-                text.StartsWith("[[") || text.StartsWith("\\["))
-            || startNode.Nodes |> Seq.exists (fun n ->
-                (stringManager.GetMetadataForID n.KeyId.lower).startsWithSquareBracket && n.Key.StartsWith("[["))
-            || startNode.Leaves |> Seq.exists (fun l ->
-                (stringManager.GetMetadataForID l.KeyId.lower).startsWithSquareBracket && l.Key.StartsWith("[["))
+        // Single-pass zero-allocation scan over AllArray for macro / conditional markers.
+        let mutable hasConditionalBranch = false
+        let mutable hasMacro = (stringManager.GetMetadataForID startNode.KeyId.lower).containsDoubleDollar
+        let mutable scanIdx = 0
 
-        let hasMacro =
-            hasConditionalBranch
-            || (stringManager.GetMetadataForID startNode.KeyId.lower).containsDoubleDollar
-            || startNode.LeafValues |> Seq.exists (fun lv ->
+        while (not hasConditionalBranch || not hasMacro) && scanIdx < childCount do
+            match allChildren.[scanIdx] with
+            | LeafValueC lv ->
                 let text = lv.ValueText
-                text.StartsWith("$") ||
-                text = "=" || text = "<" || text = ">" || text = "<=" || text = ">=" || text = "!=" || text = "==" || text = "?="
-            )
-            || startNode.Nodes |> Seq.exists (fun n ->
-                (stringManager.GetMetadataForID n.KeyId.lower).containsDoubleDollar)
-            || startNode.Leaves |> Seq.exists (fun l ->
-                (stringManager.GetMetadataForID l.KeyId.lower).containsDoubleDollar)
+                if not hasConditionalBranch && (text.StartsWith("[[", StringComparison.Ordinal) || text.StartsWith("\\[", StringComparison.Ordinal)) then
+                    hasConditionalBranch <- true
+                    hasMacro <- true
+                elif not hasMacro && (
+                    text.StartsWith("$", StringComparison.Ordinal)
+                    || text = "=" || text = "<" || text = ">" || text = "<=" || text = ">=" || text = "!=" || text = "==" || text = "?=") then
+                    hasMacro <- true
+            | NodeC n ->
+                let md = stringManager.GetMetadataForID n.KeyId.lower
+                if not hasConditionalBranch && md.startsWithSquareBracket && n.Key.StartsWith("[[", StringComparison.Ordinal) then
+                    hasConditionalBranch <- true
+                    hasMacro <- true
+                elif not hasMacro && md.containsDoubleDollar then
+                    hasMacro <- true
+            | LeafC l ->
+                let md = stringManager.GetMetadataForID l.KeyId.lower
+                if not hasConditionalBranch && md.startsWithSquareBracket && l.Key.StartsWith("[[", StringComparison.Ordinal) then
+                    hasConditionalBranch <- true
+                    hasMacro <- true
+                elif not hasMacro && md.containsDoubleDollar then
+                    hasMacro <- true
+            | _ -> ()
+
+            scanIdx <- scanIdx + 1
 
         // 在合取语义的触发器块中，若显式使用 `is_scope_type = <scope>` 进行运行时类型守卫，
         // 则将当前块的校验作用域窄化为对应具体作用域，避免多态 from/target 产生误报。
         let ctx =
             if not hasConditionalBranch
-               && leafSpecificDict.ContainsKey isScopeTypeId.lower
+               && compiledRules.ContainsLeafKey isScopeTypeId.lower
                && not (isNonConjunctiveBlock startNode.Key) then
                 let mutable matchedScope: Scope option = None
                 let mutable matchedCount = 0
 
-                for leaf in startNode.Leaves do
-                    if leaf.Operator = CWTools.Parser.Types.Operator.Equals then
+                for i = 0 to childCount - 1 do
+                    match allChildren.[i] with
+                    | LeafC leaf when leaf.Operator = CWTools.Parser.Types.Operator.Equals ->
                         let _, keyIds, validationLeaf = RuleValidationHelpers.normalizeConditionalLeaf leaf
 
                         if keyIds.lower = isScopeTypeId.lower then
@@ -405,6 +431,7 @@ type RuleValidationService
                                 | Some s when s <> anyScope && s <> scopeManager.InvalidScope ->
                                     matchedScope <- Some s
                                 | _ -> ()
+                    | _ -> ()
 
                 match matchedCount, matchedScope with
                 | 1, Some narrowed ->
@@ -427,9 +454,9 @@ type RuleValidationService
                    && not isExpandedSnippet
                    && not (stringManager.GetMetadataForID keyIds.lower).containsDoubleDollar then
                     let suggestion =
-                        leafSpecificDict.Keys
+                        compiledRules.LeafSpecificKeys
                         |> Seq.map (fun id -> stringManager.GetStringForID id)
-                        |> NameSuggestion.didYouMean key
+                        |> NameSuggestion.didYouMeanCached compiledRules.LeafSuggestionCacheKey key
 
                     inv
                         (ErrorCodes.ConfigRulesUnexpectedPropertyNode
@@ -441,32 +468,73 @@ type RuleValidationService
                 else
                     innerErrors
 
-            let found, value = leafSpecificDict.TryGetValue keyIds.lower
+            let mutable foundOK = false
+            let mutable any = false
+            let mutable res = innerErrors
+            let quoted = leaf.KeyId.quoted
 
-            let rs =
-                if found then
-                    seq {
-                        yield! value
-                        yield! leafrules
-                    }
-                else
-                    upcast leafrules
+            let inline tryLeafRule (rule: NewRule) =
+                match rule with
+                | LeafRule(l, r), o when
+                    checkQuotes quoted o.keyRequiredQuotes
+                    && FieldValidators.checkLeftField p Severity.Error ctx l keyIds ->
+                    let x = applyLeafRule startNode ctx o l r validationLeaf res
+                    if x.Equals res then
+                        foundOK <- true
+                    else
+                        any <- true
+                    res <- x
+                | _ -> ()
 
-            rs
-            |> Seq.filter (function
-                | LeafRule(l, _), o ->
-                    checkQuotes leaf.KeyId.quoted o.keyRequiredQuotes
-                    && FieldValidators.checkLeftField p Severity.Error ctx l keyIds
-                | _ -> false)
-            |> (fun rs ->
-                lazyErrorMerge
-                    rs
-                    (function
-                    | (LeafRule(l, r), o) -> applyLeafRule startNode ctx o l r validationLeaf
-                    | _ -> failwith "Unexpected")
-                    createDefault
-                    innerErrors
-                    true)
+            let inline tryLeafList (items: NewRule list) =
+                let mutable cur = items
+                while not foundOK && not cur.IsEmpty do
+                    tryLeafRule cur.Head
+                    cur <- cur.Tail
+
+            let inline tryLeafArr (arr: NewRule array) =
+                let mutable i = 0
+                while not foundOK && i < arr.Length do
+                    tryLeafRule arr.[i]
+                    i <- i + 1
+
+            let inline tryLeafBucketSpec (b: RulesMemoize.CompiledRuleBucket) =
+                let mutable spec = Unchecked.defaultof<_>
+                if b.LeafSpecific.TryGetValue(keyIds.lower, &spec) then
+                    tryLeafList spec
+
+            match compiledRules.SingleBucket with
+            | Some b ->
+                tryLeafBucketSpec b
+                if not foundOK then tryLeafArr b.LeafRules
+            | None ->
+                let baseAliases = compiledRules.BaseAliases
+                let subtypedAliases = compiledRules.SubtypedAliases
+                let mutable i = baseAliases.Length - 1
+                while not foundOK && i >= 0 do
+                    tryLeafBucketSpec baseAliases.[i]
+                    i <- i - 1
+                if not foundOK then tryLeafBucketSpec compiledRules.Own
+                let mutable j = subtypedAliases.Length - 1
+                while not foundOK && j >= 0 do
+                    tryLeafBucketSpec subtypedAliases.[j]
+                    j <- j - 1
+                let mutable k = 0
+                while not foundOK && k < subtypedAliases.Length do
+                    tryLeafArr subtypedAliases.[k].LeafRules
+                    k <- k + 1
+                if not foundOK then tryLeafArr compiledRules.Own.LeafRules
+                let mutable m = 0
+                while not foundOK && m < baseAliases.Length do
+                    tryLeafArr baseAliases.[m].LeafRules
+                    m <- m + 1
+
+            if foundOK then innerErrors
+            elif not any then createDefault ()
+            else
+                (merger innerErrors res)
+                |> Option.map (fun e -> e <&&&> innerErrors)
+                |> Option.defaultValue innerErrors
 
         let tryAliasParameterRules (parameterRules: NewRule array) =
             let isAliasParameterComparisonValueRule ((ruleType, _): NewRule) =
@@ -542,7 +610,7 @@ type RuleValidationService
 
             let key, keyIds =
                 let metadata = (stringManager.GetMetadataForID keyIds.lower)
-                if metadata.startsWithSquareBracket && key.StartsWith("[[") && key.Contains("]") then
+                if metadata.startsWithSquareBracket && key.StartsWith("[[", StringComparison.Ordinal) && key.IndexOf(']') >= 0 then
                     let prefixEnd = key.IndexOf(']')
                     if prefixEnd >= 0 && prefixEnd + 1 < key.Length then
                         let real = key.Substring(prefixEnd + 1)
@@ -560,9 +628,9 @@ type RuleValidationService
                    && not isExpandedSnippet
                    && not (stringManager.GetMetadataForID keyIds.lower).containsDoubleDollar then
                     let suggestion =
-                        nodeSpecificDict.Keys
+                        compiledRules.NodeSpecificKeys
                         |> Seq.map (fun id -> stringManager.GetStringForID id)
-                        |> NameSuggestion.didYouMean key
+                        |> NameSuggestion.didYouMeanCached compiledRules.NodeSuggestionCacheKey key
 
                     inv
                         (ErrorCodes.ConfigRulesUnexpectedPropertyLeaf
@@ -573,41 +641,79 @@ type RuleValidationService
                 else
                     innerErrors
 
-            let found, value = nodeSpecificDict.TryGetValue keyIds.lower
+            let mutable foundOK = false
+            let mutable any = false
+            let mutable res = innerErrors
+            let quoted = node.KeyId.quoted
+            let isParametersNode = String.Equals(node.Key, "parameters", StringComparison.OrdinalIgnoreCase)
 
-            let rs =
-                if found then
-                    seq {
-                        yield! value
-                        yield! noderules
-                    }
-                else
-                    upcast noderules
+            let inline tryNodeRule (rule: NewRule) =
+                match rule with
+                | NodeRule(l, r), o when
+                    checkQuotes quoted o.keyRequiredQuotes
+                    && FieldValidators.checkLeftField p Severity.Error ctx l keyIds ->
+                    let effectiveRules =
+                        if isParametersNode then
+                            tryAliasParameterRules r
+                            |> Option.map (fun aliasRules -> Array.append aliasRules r)
+                            |> Option.defaultValue r
+                        else
+                            r
 
-            rs
-            |> Seq.filter (function
-                | NodeRule(l, rs), o ->
-                    checkQuotes node.KeyId.quoted o.keyRequiredQuotes
-                    && FieldValidators.checkLeftField p Severity.Error ctx l keyIds
-                | _ -> false)
-            |> (fun rs ->
-                lazyErrorMerge
-                    rs
-                    (function
-                    | (NodeRule(l, r), o) ->
-                        let rules =
-                            if String.Equals(node.Key, "parameters", StringComparison.OrdinalIgnoreCase) then
-                                tryAliasParameterRules r
-                                |> Option.map (fun aliasRules -> Array.append aliasRules r)
-                                |> Option.defaultValue r
-                            else
-                                r
+                    let x = applyNodeRule enforceCardinality ctx o l effectiveRules node res
+                    if x.Equals res then
+                        foundOK <- true
+                    else
+                        any <- true
+                    res <- x
+                | _ -> ()
 
-                        applyNodeRule enforceCardinality ctx o l rules node
-                    | _ -> failwith "Unexpected")
-                    createDefault
-                    innerErrors
-                    false)
+            let inline tryNodeList (items: NewRule list) =
+                let mutable cur = items
+                while not foundOK && not cur.IsEmpty do
+                    tryNodeRule cur.Head
+                    cur <- cur.Tail
+
+            let inline tryNodeArr (arr: NewRule array) =
+                let mutable i = 0
+                while not foundOK && i < arr.Length do
+                    tryNodeRule arr.[i]
+                    i <- i + 1
+
+            let inline tryNodeBucketSpec (b: RulesMemoize.CompiledRuleBucket) =
+                let mutable spec = Unchecked.defaultof<_>
+                if b.NodeSpecific.TryGetValue(keyIds.lower, &spec) then
+                    tryNodeList spec
+
+            match compiledRules.SingleBucket with
+            | Some b ->
+                tryNodeBucketSpec b
+                if not foundOK then tryNodeArr b.NodeRules
+            | None ->
+                let baseAliases = compiledRules.BaseAliases
+                let subtypedAliases = compiledRules.SubtypedAliases
+                let mutable i = baseAliases.Length - 1
+                while not foundOK && i >= 0 do
+                    tryNodeBucketSpec baseAliases.[i]
+                    i <- i - 1
+                if not foundOK then tryNodeBucketSpec compiledRules.Own
+                let mutable j = subtypedAliases.Length - 1
+                while not foundOK && j >= 0 do
+                    tryNodeBucketSpec subtypedAliases.[j]
+                    j <- j - 1
+                let mutable k = 0
+                while not foundOK && k < subtypedAliases.Length do
+                    tryNodeArr subtypedAliases.[k].NodeRules
+                    k <- k + 1
+                if not foundOK then tryNodeArr compiledRules.Own.NodeRules
+                let mutable m = 0
+                while not foundOK && m < baseAliases.Length do
+                    tryNodeArr baseAliases.[m].NodeRules
+                    m <- m + 1
+
+            if foundOK then innerErrors
+            elif not any then createDefault ()
+            else res
 
         let inline leafValueFun innerErrors (leafvalue: LeafValue) =
             let createDefault () =
@@ -632,7 +738,7 @@ type RuleValidationService
                 else
                     innerErrors
 
-            leafvaluerules
+            compiledRules.LeafValueRules
             |> Seq.filter (function
                 | LeafValueRule l, o -> FieldValidators.checkLeftField p Severity.Error ctx l leafvalue.ValueId
                 | _ -> false)
@@ -658,7 +764,7 @@ type RuleValidationService
                 else
                     innerErrors
 
-            valueclauserules
+            compiledRules.ValueClauseRules
             |> (fun rs ->
                 lazyErrorMerge
                     rs
@@ -670,18 +776,20 @@ type RuleValidationService
                     true)
 
         let inline checkCardinality (clause: IClause) innerErrors (rule: NewRule) =
+            let _, ruleOpts = rule
+            if ruleOpts.min <= 0 && ruleOpts.max >= childCount then
+                innerErrors
+            else
             match rule with
             | NodeRule(SpecificField(SpecificValue key), _), opts
             | LeafRule(SpecificField(SpecificValue key), _), opts ->
-                let leafcount =
-                    clause.Leaves
-                    |> Seq.sumBy (fun leaf -> if leaf.KeyId.lower = key.lower then 1 else 0)
-
-                let childcount =
-                    clause.Nodes
-                    |> Seq.sumBy (fun child -> if child.KeyId.lower = key.lower then 1 else 0)
-
-                let total = leafcount + childcount
+                let mutable total = 0
+                let targetLower = key.lower
+                for i = 0 to childCount - 1 do
+                    match allChildren.[i] with
+                    | LeafC leaf when leaf.KeyId.lower = targetLower -> total <- total + 1
+                    | NodeC child when child.KeyId.lower = targetLower -> total <- total + 1
+                    | _ -> ()
 
                 if opts.min > total && not hasMacro then
                     let minSeverity =
@@ -823,11 +931,46 @@ type RuleValidationService
                     innerErrors
             | _ -> innerErrors
 
-        (foldUntilCancelled valueFun errors startNode.Leaves)
-        |> (fun current -> foldUntilCancelled nodeFun current startNode.Nodes)
-        |> (fun current -> foldUntilCancelled leafValueFun current startNode.LeafValues)
-        |> (fun current -> foldUntilCancelled valueClauseFun current startNode.ValueClauses)
-        |> (fun current -> foldUntilCancelled (checkCardinality startNode) current rules)
+        let mutable accErrors = errors
+        let mutable keepGoing = not (validationCancelled ())
+        let mutable i = 0
+        while keepGoing && i < childCount do
+            match allChildren.[i] with
+            | LeafC l ->
+                accErrors <- valueFun accErrors l
+                keepGoing <- not (validationCancelled ())
+            | _ -> ()
+            i <- i + 1
+        i <- 0
+        while keepGoing && i < childCount do
+            match allChildren.[i] with
+            | NodeC n ->
+                accErrors <- nodeFun accErrors n
+                keepGoing <- not (validationCancelled ())
+            | _ -> ()
+            i <- i + 1
+        i <- 0
+        while keepGoing && i < childCount do
+            match allChildren.[i] with
+            | LeafValueC lv ->
+                accErrors <- leafValueFun accErrors lv
+                keepGoing <- not (validationCancelled ())
+            | _ -> ()
+            i <- i + 1
+        i <- 0
+        while keepGoing && i < childCount do
+            match allChildren.[i] with
+            | ValueClauseC vc ->
+                accErrors <- valueClauseFun accErrors vc
+                keepGoing <- not (validationCancelled ())
+            | _ -> ()
+            i <- i + 1
+        i <- 0
+        while keepGoing && i < rules.Length do
+            accErrors <- checkCardinality startNode accErrors rules.[i]
+            keepGoing <- not (validationCancelled ())
+            i <- i + 1
+        accErrors
 
     and applyValueField severity (vt: CWTools.Rules.ValueType) (leaf: Leaf) =
         FieldValidators.checkValidValue varMap enumsMap localisation severity vt leaf.ValueId leaf
@@ -977,17 +1120,13 @@ type RuleValidationService
         // or random_ground_combat_$SIDE_B$ = { limit = { ... } }),
         // don't enforce cardinality on children — we can't statically know the resolved target
         let enforceCardinality =
-            if (node.Key.StartsWith("$") && node.Key.EndsWith("$") && node.Key.Length > 2)
+            if (node.Key.Length > 2 && node.Key.[0] = '$' && node.Key.[node.Key.Length - 1] = '$')
                || (stringManager.GetMetadataForID node.KeyId.lower).containsDoubleDollar then
                 false
             else
                 enforceCardinality
 
-        let childRules =
-            if options.forbiddenQuotedValues.IsEmpty then
-                rules
-            else
-                rules |> Array.map (inheritForbiddenQuotedValues options.forbiddenQuotedValues)
+        let childRules = inheritForbiddenQuotedRules options.forbiddenQuotedValues rules
 
         let newErrors =
             (match options.requiredScopes with
@@ -1173,11 +1312,7 @@ type RuleValidationService
                                    "")
                                valueclause ]
                      ))
-        <&&> (let childRules =
-                 if options.forbiddenQuotedValues.IsEmpty then
-                     rules
-                 else
-                     rules |> Array.map (inheritForbiddenQuotedValues options.forbiddenQuotedValues)
+        <&&> (let childRules = inheritForbiddenQuotedRules options.forbiddenQuotedValues rules
 
              applyClauseField enforceCardinality options.severity newCtx childRules valueclause errors)
 

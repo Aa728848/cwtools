@@ -77,7 +77,7 @@ module ChangeLocScope =
     /// Identifier-shaped loc segment: letters and digits joined by underscores,
     /// starting with a letter. Distinguishes an unresolved database/script name
     /// (for example a saved event target) from malformed command text.
-    let private isIdentifierShaped (key: string) =
+    let internal isIdentifierShaped (key: string) =
         key.Length > 0
         && System.Char.IsLetter key.[0]
         && key |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')

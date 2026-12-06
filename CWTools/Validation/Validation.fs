@@ -753,6 +753,24 @@ type EntitySet<'T when 'T :> ComputedData>(entities: struct (Entity * Lazy<'T>) 
     let _entities = lazy (entities |> List.ofSeq)
     let force () = _entities.Value
 
+    let _allEffects =
+        lazy
+            (let acc = ResizeArray<Node>()
+             for struct (_, d) in force () do
+                 match d.Force().EffectBlocks with
+                 | Some xs -> acc.AddRange(xs)
+                 | None -> ()
+             List.ofSeq acc)
+
+    let _allTriggers =
+        lazy
+            (let acc = ResizeArray<Node>()
+             for struct (_, d) in force () do
+                 match d.Force().TriggerBlocks with
+                 | Some xs -> acc.AddRange(xs)
+                 | None -> ()
+             List.ofSeq acc)
+
     member _.GlobMatch(pattern: string) =
         let glob = Glob.Parse(pattern)
 
@@ -778,13 +796,9 @@ type EntitySet<'T when 'T :> ComputedData>(entities: struct (Entity * Lazy<'T>) 
     member _.All = force () |> List.map (fun struct (es, _) -> es.entity)
     member _.AllWithData = force () |> List.map (fun struct (es, d) -> es.entity, d)
 
-    member this.AllEffects =
-        force ()
-        |> List.collect (fun struct (_, d) -> d.Force().EffectBlocks |> Option.defaultValue [])
+    member _.AllEffects = _allEffects.Value
 
-    member this.AllTriggers =
-        force ()
-        |> List.collect (fun struct (_, d) -> d.Force().TriggerBlocks |> Option.defaultValue [])
+    member _.AllTriggers = _allTriggers.Value
 
     member _.AddOrGetCached id generator =
         force ()
@@ -893,29 +907,62 @@ module ValidationCore =
     //     let key = (^a : (member Key : string) l)
     //     sev, pos, key.Length, s
 
+    [<AbstractClass; Sealed>]
+    type private FastInvalidId() =
+        static let mutable nextThreadTag = 0L
+
+        [<System.ThreadStatic; DefaultValue>]
+        static val mutable private threadTag: int64
+
+        [<System.ThreadStatic; DefaultValue>]
+        static val mutable private localSeq: int64
+
+        static member Next() : Guid =
+            let mutable tag = FastInvalidId.threadTag
+            if tag = 0L then
+                tag <- System.Threading.Interlocked.Increment(&nextThreadTag)
+                FastInvalidId.threadTag <- tag
+            let seqNum = FastInvalidId.localSeq + 1L
+            FastInvalidId.localSeq <- seqNum
+            Guid(
+                int seqNum,
+                int16 (seqNum >>> 32),
+                int16 (seqNum >>> 48),
+                byte tag,
+                byte (tag >>> 8),
+                byte (tag >>> 16),
+                byte (tag >>> 24),
+                byte (tag >>> 32),
+                byte (tag >>> 40),
+                byte (tag >>> 48),
+                byte (tag >>> 56)
+            )
+
+    let inline private nextInvalidId () = FastInvalidId.Next()
+
     let (<&>) f1 f2 x =
         match f1 x, f2 x with
         | OK, OK -> OK
-        | Invalid(_, e1), Invalid(_, e2) -> Invalid(Guid.NewGuid(), (e1 @ e2))
+        | Invalid(_, e1), Invalid(_, e2) -> Invalid(nextInvalidId (), (e1 @ e2))
         | Invalid(g, e), OK
         | OK, Invalid(g, e) -> Invalid(g, e)
 
     let (<&&>) f1 f2 =
         match f1, f2 with
         | OK, OK -> OK
-        | Invalid(_, e1), Invalid(_, e2) -> Invalid(Guid.NewGuid(), (e1 @ e2))
+        | Invalid(_, e1), Invalid(_, e2) -> Invalid(nextInvalidId (), (e1 @ e2))
         | Invalid(g, e), OK
         | OK, Invalid(g, e) -> Invalid(g, e)
 
     let (<&&&>) e f =
         match f with
-        | OK -> Invalid(Guid.NewGuid(), [ e ])
-        | Invalid(g, es) -> Invalid(Guid.NewGuid(), e :: es)
+        | OK -> Invalid(nextInvalidId (), [ e ])
+        | Invalid(_, es) -> Invalid(nextInvalidId (), e :: es)
 
     let (<&?&>) f1 f2 =
         match f1, f2 with
         | OK, OK -> OK
-        | Invalid(_, e1), Invalid(_, e2) -> Invalid(Guid.NewGuid(), (e1 @ e2))
+        | Invalid(_, e1), Invalid(_, e2) -> Invalid(nextInvalidId (), (e1 @ e2))
         | Invalid(_, e), OK -> OK
         | OK, Invalid(_, e) -> OK
 
@@ -946,9 +993,34 @@ module ValidationCore =
                         message = String.concat "\nor\n" messages
                         relatedErrors = if related.IsEmpty then None else Some related }
 
+    let private combineValidationResults (results: seq<ValidationResult>) =
+        let mutable collected: ResizeArray<CWError> | null = null
+        let mutable firstInvalid = OK
+
+        for r in results do
+            match r with
+            | OK -> ()
+            | Invalid(_, []) -> ()
+            | Invalid(_, errs) as inv ->
+                if isNull collected then
+                    match firstInvalid with
+                    | OK -> firstInvalid <- inv
+                    | Invalid(_, prev) ->
+                        let list = ResizeArray<CWError>(prev.Length + errs.Length)
+                        list.AddRange(prev)
+                        list.AddRange(errs)
+                        collected <- list
+                else
+                    collected.AddRange(errs)
+
+        if not (isNull collected) then
+            Invalid(nextInvalidId (), List.ofSeq collected)
+        else
+            firstInvalid
+
     // Parallelising something this small makes it slower!
-    let (<&!!&>) es f = es |> PSeq.map f |> Seq.fold (<&&>) OK
-    let (<&!&>) es f = es |> Seq.map f |> Seq.fold (<&&>) OK
+    let (<&!!&>) es f = es |> PSeq.map f |> combineValidationResults
+    let (<&!&>) es f = es |> Seq.map f |> combineValidationResults
     let applyToAll es f e = es |> Seq.fold f e
 
     let (<&??&>) es f = es |> Seq.map f |> Seq.reduce (<&?&>)
@@ -997,24 +1069,20 @@ module ValidationCore =
 
 
     let inline lazyErrorMerge rs f ([<InlineIfLambda>] defValue) (errors: ValidationResult) merge =
-        // let lazyErrorMerge rs f defValue (errors: ValidationResult) merge =
-        // let mutable state = errors
-        //        let mutable foundOK = false
-        //        let mutable any = false        //Take every potential rule
-        let struct (foundOK, any, res) =
-            rs
-            |> Seq.fold
-                (fun struct (foundOK, any, es) r ->
-                    if foundOK then
-                        struct (foundOK, any, es)
-                    else
-                        (let x = f r es in
+        let mutable foundOK = false
+        let mutable any = false
+        let mutable res = errors
+        use e = (rs: seq<_>).GetEnumerator()
 
-                         if x.Equals es then
-                             struct (true, any, x)
-                         else
-                             struct (foundOK, true, x)))
-                struct (false, false, errors)
+        while not foundOK && e.MoveNext() do
+            let x = f e.Current res
+
+            if x.Equals res then
+                foundOK <- true
+                res <- x
+            else
+                any <- true
+                res <- x
 
         match foundOK, any, merge with
         | true, _, _ -> errors

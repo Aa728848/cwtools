@@ -515,7 +515,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
     /// Handles cases where [[PARAM]content] is embedded within a larger
     /// identifier token (e.g., "prefix[[PARAM]_suffix]").
     let rec resolveInlineBracketConditionals (values: Map<string, string>) (text: string) =
-        if text.IndexOf("[[") < 0 then
+        if text.IndexOf("[[", StringComparison.Ordinal) < 0 then
             text
         else
             let sb = System.Text.StringBuilder(text.Length)
@@ -587,7 +587,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
             sb.ToString()
 
-    let replaceScriptedParameters (parameters: (string * string) seq) (text: string) =
+    let createScriptedParameterReplacer (parameters: (string * string) seq) =
         let values =
             parameters
             |> Seq.choose (fun (key, value) ->
@@ -595,73 +595,135 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 if String.IsNullOrWhiteSpace name then None else Some(name, value))
             |> Map.ofSeq
 
-        let afterBrackets = resolveInlineBracketConditionals values text
+        fun (text: string) ->
+            if String.IsNullOrEmpty text then
+                text
+            else
+                let hasBrackets = text.IndexOf("[[", StringComparison.Ordinal) >= 0
+                let hasDollar = text.IndexOf('$') >= 0
 
-        scriptedParameterPattern.Replace(
-            afterBrackets,
-            MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                | None -> m.Value)
-        )
+                if not hasBrackets && not hasDollar then
+                    text
+                else
+                    let afterBrackets =
+                        if hasBrackets then resolveInlineBracketConditionals values text else text
+
+                    if afterBrackets.IndexOf('$') < 0 then
+                        afterBrackets
+                    else
+                        scriptedParameterPattern.Replace(
+                            afterBrackets,
+                            MatchEvaluator(fun m ->
+                                let name = m.Groups.[1].Value
+                                match values |> Map.tryFind name with
+                                | Some value -> value
+                                | None when m.Groups.[2].Success -> m.Groups.[2].Value
+                                | None -> m.Value)
+                        )
+
+    let replaceScriptedParameters (parameters: (string * string) seq) (text: string) =
+        (createScriptedParameterReplacer parameters) text
 
     let replaceNodeScriptedParameters (parameters: (string * string) list) (node: Node) =
-        let stringReplace = replaceScriptedParameters parameters
+        let stringReplace = createScriptedParameterReplacer parameters
 
         let rec foldOverNode (node: Node) =
-            node.Key <- stringReplace node.Key
+            let nodeKey = node.Key
+            let newNodeKey = stringReplace nodeKey
 
-            node.Leaves
-            |> Seq.iter (fun (l: Leaf) ->
-                l.Key <- stringReplace l.Key
+            if not (obj.ReferenceEquals(newNodeKey, nodeKey)) && newNodeKey <> nodeKey then
+                node.Key <- newNodeKey
 
-                match l.Value with
-                | Value.String s ->
-                    l.Value <-
-                        String(
-                            stringReplace (s.GetString())
-                            |> CWTools.Utilities.StringResource.stringManager.InternIdentifierToken
-                        )
-                | Value.QString s ->
-                    l.Value <-
-                        QString(
-                            stringReplace (s.GetString())
-                            |> CWTools.Utilities.StringResource.stringManager.InternIdentifierToken
-                        )
-                | _ -> ())
+            let children = node.AllArray
 
-            node.LeafValues
-            |> Seq.iter (fun (l: LeafValue) ->
-                match l.Value with
-                | Value.String s ->
-                    l.Value <-
-                        String(
-                            stringReplace (s.GetString())
-                            |> CWTools.Utilities.StringResource.stringManager.InternIdentifierToken
-                        )
-                | Value.QString s ->
-                    l.Value <-
-                        QString(
-                            stringReplace (s.GetString())
-                            |> CWTools.Utilities.StringResource.stringManager.InternIdentifierToken
-                        )
-                | _ -> ())
+            for i = 0 to children.Length - 1 do
+                match children.[i] with
+                | LeafC l ->
+                    let leafKey = l.Key
+                    let newLeafKey = stringReplace leafKey
 
-            node.Nodes |> Seq.iter foldOverNode
+                    if not (obj.ReferenceEquals(newLeafKey, leafKey)) && newLeafKey <> leafKey then
+                        l.Key <- newLeafKey
+
+                    match l.Value with
+                    | Value.String s ->
+                        let raw = s.GetString()
+                        let replaced = stringReplace raw
+
+                        if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                            l.Value <- String(CWTools.Utilities.StringResource.stringManager.InternIdentifierToken replaced)
+                    | Value.QString s ->
+                        let raw = s.GetString()
+                        let replaced = stringReplace raw
+
+                        if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                            l.Value <- QString(CWTools.Utilities.StringResource.stringManager.InternIdentifierToken replaced)
+                    | _ -> ()
+                | LeafValueC l ->
+                    match l.Value with
+                    | Value.String s ->
+                        let raw = s.GetString()
+                        let replaced = stringReplace raw
+
+                        if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                            l.Value <- String(CWTools.Utilities.StringResource.stringManager.InternIdentifierToken replaced)
+                    | Value.QString s ->
+                        let raw = s.GetString()
+                        let replaced = stringReplace raw
+
+                        if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                            l.Value <- QString(CWTools.Utilities.StringResource.stringManager.InternIdentifierToken replaced)
+                    | _ -> ()
+                | NodeC child -> foldOverNode child
+                | _ -> ()
 
         foldOverNode node
 
-    let mergeDefinedVariables (m: Map<string, (string * range) array>) (map: Map<string, ResizeArray<string * range>>) =
-        Map.toList map
-        |> List.fold
-            (fun m2 (n, k) ->
-                if Map.containsKey n m2 then
-                    Map.add n (Array.append (k.ToArray()) m2[n]) m2
-                else
-                    Map.add n (k.ToArray()) m2)
-            m
+    let mergeDefinedVariablesMany
+        (initial: Map<string, (string * range) array>)
+        (maps: seq<Map<string, ResizeArray<string * range>>>)
+        =
+        let chunksByKey = Dictionary<string, ResizeArray<ResizeArray<string * range>>>(StringComparer.Ordinal)
+
+        for map in maps do
+            for kv in map do
+                let mutable list = Unchecked.defaultof<_>
+
+                if not (chunksByKey.TryGetValue(kv.Key, &list)) then
+                    list <- ResizeArray<_>()
+                    chunksByKey.[kv.Key] <- list
+
+                list.Add(kv.Value)
+
+        let mutable result = initial
+
+        for kv in chunksByKey do
+            let key = kv.Key
+            let chunks = kv.Value
+            let existing = result |> Map.tryFind key |> Option.defaultValue [||]
+            let mutable total = existing.Length
+
+            for i = 0 to chunks.Count - 1 do
+                total <- total + chunks.[i].Count
+
+            let combined = Array.zeroCreate<string * range> total
+            let mutable offset = 0
+
+            // Fold semantics prepend newer chunks before older chunks while preserving per-chunk order.
+            for i = chunks.Count - 1 downto 0 do
+                let chunk = chunks.[i]
+                let count = chunk.Count
+
+                if count > 0 then
+                    chunk.CopyTo(0, combined, offset, count)
+                    offset <- offset + count
+
+            if existing.Length > 0 then
+                Array.Copy(existing, 0, combined, offset, existing.Length)
+
+            result <- Map.add key combined result
+
+        result
 
     // Both full and staged refresh use this exact deterministic winner helper.
     let scriptedVariableContributions (entities: struct (Entity * Lazy<'T>) list) =
@@ -913,19 +975,17 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             try
                 let referencedTypes, definedVariables, _, _, savedEventTargets = tempInfoService.BatchFolds entity
                 let scriptedEffectReferences =
-                    referencedTypes
-                    |> Seq.tryFind (fun reference -> reference.Key = "scripted_effect")
-                    |> Option.map (fun reference -> reference.Value |> Seq.toList)
-                    |> Option.defaultValue []
+                    match referencedTypes.TryGetValue "scripted_effect" with
+                    | true, refs -> List.ofSeq refs
+                    | false, _ -> []
                 struct (definedVariables, scriptedEffectReferences, savedEventTargets)
             with ex ->
                 // Keep refresh safe for unusual rule sets while retaining the old individual-fold behaviour.
                 logDiag $"Refresh compact fact batch failed for %s{entity.filepath}: %s{ex.Message}"
                 let scriptedEffectReferences =
-                    tempInfoService.GetReferencedTypes entity
-                    |> Seq.tryFind (fun reference -> reference.Key = "scripted_effect")
-                    |> Option.map (fun reference -> reference.Value |> Seq.toList)
-                    |> Option.defaultValue []
+                    match (tempInfoService.GetReferencedTypes entity).TryGetValue "scripted_effect" with
+                    | true, refs -> List.ofSeq refs
+                    | false, _ -> []
                 struct (
                     tempInfoService.GetDefinedVariables entity,
                     scriptedEffectReferences,
@@ -942,7 +1002,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         let results =
             entityFacts
             |> Seq.map (fun struct (definedVariables, _, _) -> definedVariables)
-            |> Seq.fold mergeDefinedVariables predefValues
+            |> mergeDefinedVariablesMany predefValues
         logDiag $"Refresh step GetDefinedVariables: %0.3f{float subTimer.ElapsedMilliseconds / 1000.0}s"
         subTimer.Restart()
 
@@ -1081,6 +1141,12 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             if Map.isEmpty scriptedDefinitions then
                 Seq.empty
             else
+                let scriptedDefNames =
+                    let hs = HashSet<string>(scriptedDefinitions.Count, StringComparer.OrdinalIgnoreCase)
+                    for kv in scriptedDefinitions do
+                        hs.Add(kv.Key) |> ignore
+                    hs
+
                 let extractCallParams (callNode: Node) =
                     callNode.Values |> List.map (fun l -> "$" + l.Key + "$", l.ValueText)
 
@@ -1091,20 +1157,25 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     let calls = ResizeArray<string * (string * string) list * range>()
 
                     let rec visit (current: Node) =
-                        for value in current.Values do
-                            let key = lower value.Key
+                        let arr = current.AllArray
+                        for i = 0 to arr.Length - 1 do
+                            match arr.[i] with
+                            | LeafC value ->
+                                if scriptedDefNames.Contains(value.Key) then
+                                    calls.Add(value.Key, [], value.Position)
+                            | _ -> ()
 
-                            if Map.containsKey key scriptedDefinitions then
-                                calls.Add(value.Key, [], value.Position)
+                        for i = 0 to arr.Length - 1 do
+                            match arr.[i] with
+                            | NodeC child ->
+                                if scriptedDefNames.Contains(child.Key) then
+                                    calls.Add(child.Key, extractCallParams child, child.Position)
+                            | _ -> ()
 
-                        for child in current.Nodes do
-                            let key = lower child.Key
-
-                            if Map.containsKey key scriptedDefinitions then
-                                calls.Add(child.Key, extractCallParams child, child.Position)
-
-                        for child in current.Nodes do
-                            visit child
+                        for i = 0 to arr.Length - 1 do
+                            match arr.[i] with
+                            | NodeC child -> visit child
+                            | _ -> ()
 
                     visit node
                     List.ofSeq calls
@@ -1148,10 +1219,14 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 let targetSavingEffects = closeTargetSavingEffects 12 directTargetSavingEffects
 
                 let canonicalParams parameters =
-                    parameters
-                    |> List.sortBy fst
-                    |> List.map (fun (k, v) -> k + "=" + v)
-                    |> String.concat ";"
+                    match parameters with
+                    | [] -> ""
+                    | [ (k, v) ] -> k + "=" + v
+                    | _ ->
+                        parameters
+                        |> List.sortBy fst
+                        |> List.map (fun (k, v) -> k + "=" + v)
+                        |> String.concat ";"
 
                 let onlyConcreteValues (definedVariables: Map<string, ResizeArray<string * range>>) =
                     definedVariables
@@ -1237,31 +1312,36 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                                     |> onlyConcreteValues
 
                                 let directEventTargets =
-                                    tempInfoService.GetSavedEventTargets expandedEntity
-                                    |> onlyConcreteEventTargets callContext expandedEntity expandedNode
+                                    if Set.contains (lower name) directTargetSavingEffects then
+                                        tempInfoService.GetSavedEventTargets expandedEntity
+                                        |> onlyConcreteEventTargets callContext expandedEntity expandedNode
+                                    else
+                                        []
 
                                 // The definition's root context is invariant for every nested
-                                // call. Recomputing GetInfo per nested call dominated large
-                                // scripted-effect expansions.
-                                let rootContext =
-                                    infoContextAtPosition expandedEntity expandedNode.Position
-                                    |> Option.defaultValue settings.defaultContext
-
+                                // call. Skip it completely when there are no nested calls.
                                 let nested =
-                                    findNestedCalls expandedNode
-                                    |> List.collect (fun (nestedName, nestedParams, nestedPosition) ->
-                                        let nestedContext =
-                                            infoContextAtPosition expandedEntity nestedPosition
-                                            |> Option.map (fun staticContext ->
-                                                materializeScriptedContext
-                                                    callContext
-                                                    expandedNode
-                                                    rootContext
-                                                    staticContext
-                                                    nestedPosition)
-                                            |> Option.defaultValue callContext
+                                    match findNestedCalls expandedNode with
+                                    | [] -> []
+                                    | nestedCalls ->
+                                        let rootContext =
+                                            infoContextAtPosition expandedEntity expandedNode.Position
+                                            |> Option.defaultValue settings.defaultContext
 
-                                        collectFromScriptedEffect (depth + 1) nestedName nestedParams nestedContext newVisited)
+                                        nestedCalls
+                                        |> List.collect (fun (nestedName, nestedParams, nestedPosition) ->
+                                            let nestedContext =
+                                                infoContextAtPosition expandedEntity nestedPosition
+                                                |> Option.map (fun staticContext ->
+                                                    materializeScriptedContext
+                                                        callContext
+                                                        expandedNode
+                                                        rootContext
+                                                        staticContext
+                                                        nestedPosition)
+                                                |> Option.defaultValue callContext
+
+                                            collectFromScriptedEffect (depth + 1) nestedName nestedParams nestedContext newVisited)
 
                                 (direct, directEventTargets) :: nested
 
@@ -1345,9 +1425,11 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         let expandedScriptedData = collectExpandedScriptedData () |> Seq.cache
 
         let results =
+            let seenVarMaps = HashSet<obj>(ReferenceEqualityComparer.Instance)
             expandedScriptedData
-            |> Seq.map fst
-            |> Seq.fold mergeDefinedVariables results
+            |> Seq.choose (fun (vars, _) ->
+                if vars.IsEmpty || not (seenVarMaps.Add(box vars)) then None else Some vars)
+            |> mergeDefinedVariablesMany results
 
         lookup.varDefInfo <- addEmbeddedVarDefData results
         logDiag $"Refresh step collectExpandedScriptedData: %0.3f{float subTimer.ElapsedMilliseconds / 1000.0}s"
@@ -1363,9 +1445,11 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     acc)
                 (new ResizeArray<_>())
 
-        expandedScriptedData
-        |> Seq.collect snd
-        |> savedEventTargetResults.AddRange
+        let seenExpandedTargets = HashSet<struct (string * int * int64 * byte)>()
+        for _, targets in expandedScriptedData do
+            for (tName, tPos, tScope) as item in targets do
+                if seenExpandedTargets.Add(struct (tName, tPos.FileIndex, tPos.Code, tScope.Tag)) then
+                    savedEventTargetResults.Add(item)
 
         lookup.savedEventTargets <- savedEventTargetResults
         logDiag $"Refresh step savedEventTargets: %0.3f{float subTimer.ElapsedMilliseconds / 1000.0}s"
@@ -1651,8 +1735,19 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
                     match acc |> Map.tryFind typeKey with
                     | Some existing when
-                        existing.Count = values.Length
-                        && values |> Array.forall (fun value -> existing.Contains value.id)
+                        values.Length >= existing.Count
+                        && (let seen = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                            let mutable allInExisting = true
+                            let mutable i = 0
+                            while allInExisting && i < values.Length do
+                                let id = values.[i].id
+                                if id <> "" then
+                                    if not (existing.Contains id) then
+                                        allInExisting <- false
+                                    else
+                                        seen.Add id |> ignore
+                                i <- i + 1
+                            allInExisting && seen.Count = existing.Count)
                         -> acc
                     | _ ->
                         Map.add typeKey (values |> Seq.map _.id |> createStringSet) acc)

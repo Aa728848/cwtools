@@ -245,13 +245,13 @@ module CarrierContribution =
 
             and hashNode hash (node: Node) =
                 let hash = mix (mix hash "node") node.Key
-                hashChildren hash node.AllArray
+                mix (hashChildren hash node.AllArray) "end_node"
 
             and hashValueClause hash (clause: ValueClause) =
                 let hash =
                     clause.Keys
                     |> Array.fold (fun state key -> mix state (key.GetString())) (mix hash "clause")
-                hashChildren hash clause.AllArray
+                mix (hashChildren hash clause.AllArray) "end_clause"
 
             and hashChild hash child =
                 match child with
@@ -298,17 +298,22 @@ module ScriptedVariableContribution =
 
     let private variableLeaves (entity: Entity) =
         let isGlobal = isScriptedVariablesEntity entity
-
-        entity.entity.Leaves
-        |> Seq.indexed
-        |> Seq.choose (fun (index, leaf) ->
-            if leaf.Key.StartsWith("@", StringComparison.Ordinal)
-               && not (leaf.Key.StartsWith("@[", StringComparison.Ordinal))
-               && not (leaf.Key.StartsWith(@"@\[", StringComparison.Ordinal)) then
-                Some(index, isGlobal, leaf.Key, leaf.Value.ToRawString())
-            else
-                None)
-        |> Seq.toArray
+        let arr = entity.entity.AllArray
+        let mutable out : ResizeArray<int * bool * string * string> | null = null
+        let mutable leafIndex = 0
+        for i = 0 to arr.Length - 1 do
+            match arr.[i] with
+            | LeafC leaf ->
+                if (CWTools.Utilities.StringResource.stringManager.GetMetadataForID leaf.KeyId.lower).startsWithAmp then
+                    let k = leaf.Key
+                    if k.Length > 0 && k.[0] = '@'
+                       && not (k.StartsWith("@[", StringComparison.Ordinal))
+                       && not (k.StartsWith(@"@\[", StringComparison.Ordinal)) then
+                        if isNull out then out <- ResizeArray(4)
+                        out.Add((leafIndex, isGlobal, k, leaf.Value.ToRawString()))
+                leafIndex <- leafIndex + 1
+            | _ -> ()
+        if isNull out then Array.empty else out.ToArray()
 
     let signatureForEntity (entity: Entity) =
         if isScriptedVariablesEntity entity then
@@ -666,7 +671,7 @@ type ResourceManager<'T when 'T :> ComputedData>
             match entity with
             | Some e ->
                 let lazyi =
-                    new System.Lazy<_>((fun () -> computedDataFunction e), LazyThreadSafetyMode.PublicationOnly)
+                    new System.Lazy<_>((fun () -> computedDataFunction e), LazyThreadSafetyMode.ExecutionAndPublication)
 
                 let item = struct (e, lazyi)
                 // log "e %A %A %A" e.filepath e.logicalpath e.overwrite
@@ -809,7 +814,7 @@ type ResourceManager<'T when 'T :> ComputedData>
     let normalizeInlineParameterKey (key: string) =
         key.Trim().Trim('$') |> inlineParameterName
 
-    let replaceInlineParameters (parameters: (string * string) seq) (text: string) =
+    let createInlineParameterReplacer (parameters: (string * string) seq) =
         let values =
             parameters
             |> Seq.choose (fun (key, value) ->
@@ -817,32 +822,46 @@ type ResourceManager<'T when 'T :> ComputedData>
                 if String.IsNullOrWhiteSpace name then None else Some(name, value))
             |> Map.ofSeq
 
-        inlineParameterPattern.Replace(
-            text,
-            System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                | None -> m.Value)
-        )
+        fun (text: string) ->
+            if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
+                text
+            else
+                inlineParameterPattern.Replace(
+                    text,
+                    System.Text.RegularExpressions.MatchEvaluator(fun m ->
+                        let name = m.Groups.[1].Value
+                        match values |> Map.tryFind name with
+                        | Some value -> value
+                        | None when m.Groups.[2].Success -> m.Groups.[2].Value
+                        | None -> m.Value)
+                )
+
+    let replaceInlineParameters (parameters: (string * string) seq) (text: string) =
+        (createInlineParameterReplacer parameters) text
+
+    let createInlineParameterReplacerWithoutDefaults (parameters: (string * string) seq) =
+        let values =
+            parameters
+            |> Seq.choose (fun (key, value) ->
+                let name = normalizeInlineParameterKey key
+                if String.IsNullOrWhiteSpace name then None else Some(name, value))
+            |> Map.ofSeq
+
+        fun (text: string) ->
+            if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
+                text
+            else
+                inlineSimpleParameterPattern.Replace(
+                    text,
+                    System.Text.RegularExpressions.MatchEvaluator(fun m ->
+                        let name = m.Groups.[1].Value
+                        match values |> Map.tryFind name with
+                        | Some value -> value
+                        | None -> m.Value)
+                )
 
     let replaceInlineParametersWithoutDefaults (parameters: (string * string) seq) (text: string) =
-        let values =
-            parameters
-            |> Seq.choose (fun (key, value) ->
-                let name = normalizeInlineParameterKey key
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofSeq
-
-        inlineSimpleParameterPattern.Replace(
-            text,
-            System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None -> m.Value)
-        )
+        (createInlineParameterReplacerWithoutDefaults parameters) text
 
     let rec collectScriptedVariableValuesFromNode (node: Node) =
         [ yield!
@@ -1337,48 +1356,70 @@ type ResourceManager<'T when 'T :> ComputedData>
                                 l.Value <- replaceValueWith valueReplacer l.Value)
 
                             // After replacing LeafValues, split any unquoted values that contain spaces
-                            // into multiple LeafValues. This handles parameter expansion like
-                            // $TAGS$ -> "weapon_type_kinetic weapon_type_energy" which should become
-                            // two separate LeafValues, matching how the parser tokenizes unquoted values.
-                            let expandedLeafValues =
-                                node.AllArray
-                                |> Array.collect (fun child ->
-                                    match child with
-                                    | LeafValueC lv ->
-                                        let origValue = lv.Value
-                                        let newValue = replaceValue origValue
-                                        match origValue with
-                                        | Value.QString _ ->
-                                            lv.Value <- newValue
-                                            [| child |]
-                                        | _ ->
-                                            let text = newValue.ToRawString()
-                                            if text.Contains(" ") then
-                                                text.Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
-                                                |> Array.map (fun part ->
-                                                    LeafValueC(LeafValue(String(StringResource.stringManager.InternIdentifierToken(part)), lv.Position)))
-                                            else
-                                                lv.Value <- newValue
-                                                [| child |]
-                                    | _ -> [| child |])
-                            node.AllArray <- expandedLeafValues
+                            // into multiple LeafValues. Avoid reallocating AllArray when no split occurs.
+                            let currentAll = node.AllArray
+                            let mutable splitBuffer: ResizeArray<Child> | null = null
 
-                            node.Nodes |> Seq.iter (foldOverNode stringReplacer inlineScriptPathReplacer)
+                            for i = 0 to currentAll.Length - 1 do
+                                let child = currentAll.[i]
+                                match child with
+                                | LeafValueC lv ->
+                                    let origValue = lv.Value
+                                    let newValue = replaceValue origValue
+                                    match origValue with
+                                    | Value.QString _ ->
+                                        lv.Value <- newValue
+                                        if not (isNull splitBuffer) then splitBuffer.Add(child)
+                                    | _ ->
+                                        let text = newValue.ToRawString()
+                                        if text.IndexOf(' ') >= 0 then
+                                            if isNull splitBuffer then
+                                                splitBuffer <- ResizeArray<Child>(currentAll.Length + 2)
+                                                for j = 0 to i - 1 do
+                                                    splitBuffer.Add(currentAll.[j])
+                                            let parts = text.Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
+                                            for pIdx = 0 to parts.Length - 1 do
+                                                splitBuffer.Add(
+                                                    LeafValueC(LeafValue(String(StringResource.stringManager.InternIdentifierToken(parts.[pIdx])), lv.Position)))
+                                        else
+                                            lv.Value <- newValue
+                                            if not (isNull splitBuffer) then splitBuffer.Add(child)
+                                | _ ->
+                                    if not (isNull splitBuffer) then splitBuffer.Add(child)
+
+                            if not (isNull splitBuffer) then
+                                node.AllArray <- splitBuffer.ToArray()
+
+                            let afterSplit = node.AllArray
+                            for i = 0 to afterSplit.Length - 1 do
+                                match afterSplit.[i] with
+                                | NodeC child -> foldOverNode stringReplacer inlineScriptPathReplacer child
+                                | _ -> ()
 
                             // Parameter substitution can turn a template entry into a comment,
                             // e.g. $NO_ELEC$electronics = ... with NO_ELEC = "#".
-                            // The template has already been parsed, so remove that expanded entry
-                            // here to match how the game treats the resulting commented line.
                             let startsWithCommentMarker (text: string) =
-                                text.TrimStart().StartsWith("#", StringComparison.Ordinal)
+                                text.AsSpan().TrimStart().StartsWith("#".AsSpan(), StringComparison.Ordinal)
 
-                            node.AllArray <-
-                                node.AllArray
-                                |> Array.filter (function
-                                    | NodeC child -> not (startsWithCommentMarker child.Key)
-                                    | LeafC leaf -> not (startsWithCommentMarker leaf.Key)
-                                    | LeafValueC leafValue -> not (startsWithCommentMarker (leafValue.Value.ToRawString()))
-                                    | _ -> true)
+                            let mutable hasCommentChild = false
+                            let mutable cIdx = 0
+                            while not hasCommentChild && cIdx < afterSplit.Length do
+                                hasCommentChild <-
+                                    match afterSplit.[cIdx] with
+                                    | NodeC child -> startsWithCommentMarker child.Key
+                                    | LeafC leaf -> startsWithCommentMarker leaf.Key
+                                    | LeafValueC leafValue -> startsWithCommentMarker (leafValue.Value.ToRawString())
+                                    | _ -> false
+                                cIdx <- cIdx + 1
+
+                            if hasCommentChild then
+                                node.AllArray <-
+                                    afterSplit
+                                    |> Array.filter (function
+                                        | NodeC child -> not (startsWithCommentMarker child.Key)
+                                        | LeafC leaf -> not (startsWithCommentMarker leaf.Key)
+                                        | LeafValueC leafValue -> not (startsWithCommentMarker (leafValue.Value.ToRawString()))
+                                        | _ -> true)
 
 
                         if
@@ -1402,13 +1443,16 @@ type ResourceManager<'T when 'T :> ComputedData>
                                 // 只过滤空 key，允许空 value（空值会被替换为空字符串）
                                 // 这样 wg_crisis$CURRENT$.100 当 CURRENT 为空时能正确解析为 wg_crisis.100
                                 |> Seq.where (fun (k, v) -> k.Length > 0)
+                                |> Seq.toArray
 
+                            let valueReplacer = createInlineParameterReplacer values
                             // Substitute parameters in script name before lookup,
                             // e.g. "rarity_$RARITY$" with RARITY=common -> "rarity_common"
-                            match tryFindInlineScript (stringReplace values scriptName) with
+                            match tryFindInlineScript (valueReplacer scriptName) with
                             | Some scriptNode ->
                                 let newScriptNode = STLProcess.cloneNode scriptNode
-                                foldOverNode (stringReplace values) (stringReplaceWithoutDefaults values) newScriptNode
+                                let pathReplacer = createInlineParameterReplacerWithoutDefaults values
+                                foldOverNode valueReplacer pathReplacer newScriptNode
 
                                 newScriptNode.AllArray
                                 |> Seq.map (fun x ->
@@ -1491,7 +1535,7 @@ type ResourceManager<'T when 'T :> ComputedData>
                     let newEntity = { oldE with entity = newNode }
 
                     let lazyi =
-                        System.Lazy<_>((fun () -> computedDataFunction newEntity), LazyThreadSafetyMode.PublicationOnly)
+                        System.Lazy<_>((fun () -> computedDataFunction newEntity), LazyThreadSafetyMode.ExecutionAndPublication)
 
                     let item = struct (newEntity, lazyi)
                     if applyToLive then entitiesMap[newEntity.filepath] <- item
@@ -1521,7 +1565,7 @@ type ResourceManager<'T when 'T :> ComputedData>
                 // Already-created values are stale under the refreshed services;
                 // swap in a fresh instance so the next access recomputes on demand.
                 let lazyi =
-                    System.Lazy<_>((fun () -> computedDataFunction entity), LazyThreadSafetyMode.PublicationOnly)
+                    System.Lazy<_>((fun () -> computedDataFunction entity), LazyThreadSafetyMode.ExecutionAndPublication)
 
                 entitiesMap[pair.Key] <- struct (entity, lazyi)
                 replaced <- replaced + 1L
@@ -1699,7 +1743,7 @@ type ResourceManager<'T when 'T :> ComputedData>
                         | _ -> Overwrite.No
                     let e = { e with overwrite = preservedOverwrite }
                     let lazyi =
-                        new System.Lazy<_>((fun () -> computedDataFunction e), LazyThreadSafetyMode.PublicationOnly)
+                        new System.Lazy<_>((fun () -> computedDataFunction e), LazyThreadSafetyMode.ExecutionAndPublication)
                     let item = struct (e, lazyi)
                     entitiesMap[e.filepath] <- item
                     yield resource, Some item

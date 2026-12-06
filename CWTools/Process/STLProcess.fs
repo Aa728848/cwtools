@@ -168,24 +168,27 @@ module STLProcess =
         System.Text.RegularExpressions.Regex(@"\$([^$|]+)(?:\|([^$]*))?\$", System.Text.RegularExpressions.RegexOptions.Compiled)
 
     let substituteParams (paramList: (string * string) list) (text: string) : string =
-        let values =
-            paramList
-            |> List.choose (fun (param, value) ->
-                let name = normalizeParameterKey param
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofList
+        if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
+            text
+        else
+            let values =
+                paramList
+                |> List.choose (fun (param, value) ->
+                    let name = normalizeParameterKey param
+                    if String.IsNullOrWhiteSpace name then None else Some(name, value))
+                |> Map.ofList
 
-        parameterPattern.Replace(
-            text,
-            System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                | None -> m.Value)
-        )
+            parameterPattern.Replace(
+                text,
+                System.Text.RegularExpressions.MatchEvaluator(fun m ->
+                    let name = m.Groups.[1].Value
+                    match values |> Map.tryFind name with
+                    | Some value -> value
+                    | None when m.Groups.[2].Success -> m.Groups.[2].Value
+                    | None -> m.Value)
+            )
 
-    let private eventTargetName (value: string) =
+    let internal eventTargetName (value: string) =
         let prefix = "event_target:"
         let mutable raw = value.Trim()
 
@@ -206,84 +209,57 @@ module STLProcess =
         if name.EndsWith('?') then name.Substring(0, name.Length - 1) else name
 
     let findAllUsedEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let targetFromString (k: string) =
-                    substituteParams parameters (eventTargetName k) |> eventTargetName
-
-                let inner (leaf: Leaf) =
-                    let value = leaf.Value.ToRawString()
-                    if value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) then
-                        Some(value |> targetFromString)
-                    else
-                        None
-
-                let leaves = (x.Leaves |> Seq.choose inner |> List.ofSeq)
-                match x.Key with
-                | k when k.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) ->
-                    targetFromString k :: (leaves @ children)
-                | _ -> (leaves @ children)
-
-            )
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine ([] : string list)) |> Set.ofList
+        let targetFromString (k: string) =
+            substituteParams parameters (eventTargetName k) |> eventTargetName
+        let fNode (x: Node) (acc: string list) =
+            let mutable res = acc
+            for leaf in x.Leaves do
+                let value = leaf.Value.ToRawString()
+                if value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) then
+                    res <- targetFromString value :: res
+            if x.Key.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) then
+                targetFromString x.Key :: res
+            else
+                res
+        event |> foldNode7 fNode |> Set.ofList
 
     let findAllUsedEventTargets (event: Node) =
         findAllUsedEventTargetsWithParams [] event
 
     let findAllSavedEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let inner (leaf: Leaf) =
-                    if leaf.Key == "save_event_target_as" then
-                        let value = leaf.Value.ToRawString()
-                        Some(substituteParams parameters value)
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine ([] : string list)) |> Set.ofList
+        let fNode (x: Node) (acc: string list) =
+            let mutable res = acc
+            for leaf in x.Leaves do
+                if leaf.Key == "save_event_target_as" then
+                    res <- substituteParams parameters (leaf.Value.ToRawString()) :: res
+            res
+        event |> foldNode7 fNode |> Set.ofList
 
     let findAllSavedEventTargets (event: Node) =
         findAllSavedEventTargetsWithParams [] event
 
     let findAllExistsEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let inner (leaf: Leaf) =
+        let fNode (x: Node) (acc: string list) =
+            let mutable res = acc
+            for leaf in x.Leaves do
+                if leaf.Key == "exists" then
                     let value = leaf.Value.ToRawString()
-                    if
-                        leaf.Key == "exists"
-                        && value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase)
-                    then
-                        Some(substituteParams parameters (eventTargetName value) |> eventTargetName)
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine ([] : string list)) |> Set.ofList
+                    if value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) then
+                        res <- (substituteParams parameters (eventTargetName value) |> eventTargetName) :: res
+            res
+        event |> foldNode7 fNode |> Set.ofList
 
     let findAllExistsEventTargets (event: Node) =
         findAllExistsEventTargetsWithParams [] event
 
     let findAllSavedGlobalEventTargets (event: Node) =
-        let fNode =
-            (fun (x: Node) children ->
-                let inner (leaf: Leaf) =
-                    if leaf.Key == "save_global_event_target_as" then
-                        Some(leaf.Value.ToRawString())
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine []) |> Set.ofList
+        let fNode (x: Node) (acc: string list) =
+            let mutable res = acc
+            for leaf in x.Leaves do
+                if leaf.Key == "save_global_event_target_as" then
+                    res <- leaf.Value.ToRawString() :: res
+            res
+        event |> foldNode7 fNode |> Set.ofList
 
     /// Raw fire_on_action targets in an effect body. May contain $PARAM$
     /// placeholders, resolved to concrete on_action names at call sites.

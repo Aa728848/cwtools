@@ -285,103 +285,116 @@ type CompletionService
     ///
     ///
 
-    let valueFieldAll, valueFieldNonGlobal, scopeFieldAll, scopeFieldNonGlobal, variableFieldAll, variableFieldNonGlobal =
-        let evs =
-            varMap.TryFind "event_target"
-            |> Option.map (fun l -> l.StringValues |> List.ofSeq)
-            |> Option.defaultValue []
-            |> List.map (fun s ->
-                { key = "event_target:" + s
-                  requiredScopes = [ anyScope ]
-                  outputScope = Scope anyScope
-                  desc = None
-                  kind = CompletionCategory.Global })
+    let completionFieldsLazy =
+        lazy
+            (let evs =
+                varMap.TryFind "event_target"
+                |> Option.map (fun l -> l.StringValues |> List.ofSeq)
+                |> Option.defaultValue []
+                |> List.map (fun s ->
+                    { key = "event_target:" + s
+                      requiredScopes = [ anyScope ]
+                      outputScope = Scope anyScope
+                      desc = None
+                      kind = CompletionCategory.Global })
 
-        let gevs =
-            varMap.TryFind "global_event_target"
-            |> Option.map (fun l -> l.StringValues |> List.ofSeq)
-            |> Option.defaultValue []
-            |> List.map (fun s ->
-                { key = "event_target:" + s
-                  requiredScopes = [ anyScope ]
-                  outputScope = Scope anyScope
-                  desc = None
-                  kind = CompletionCategory.Global })
+             let gevs =
+                varMap.TryFind "global_event_target"
+                |> Option.map (fun l -> l.StringValues |> List.ofSeq)
+                |> Option.defaultValue []
+                |> List.map (fun s ->
+                    { key = "event_target:" + s
+                      requiredScopes = [ anyScope ]
+                      outputScope = Scope anyScope
+                      desc = None
+                      kind = CompletionCategory.Global })
 
-        let vars =
-            varMap.TryFind "variable"
-            |> Option.map (fun l -> l.StringValues |> List.ofSeq)
-            |> Option.defaultValue []
-            |> List.map (fun s ->
-                { key = s
-                  requiredScopes = [ anyScope ]
-                  outputScope = CompletionScopeOutput.Variable
-                  desc = None
-                  kind = CompletionCategory.Variable })
-        //        linkMap.ToList() |> List.iter (fun x -> log (sprintf "iop %A" x))
-        let scopedEffectsExtra =
-            [ "this"
-              "root"
-              "prev"
-              "prevprev"
-              "prevprevprev"
-              "prevprevprevprev"
-              "from"
-              "fromfrom"
-              "fromfromfrom"
-              "fromfromfromfrom" ]
-            |> List.map (fun s ->
-                { key = s
-                  requiredScopes = [ anyScope ]
-                  outputScope = Scope anyScope
-                  desc = None
-                  kind = CompletionCategory.Link })
+             let vars =
+                varMap.TryFind "variable"
+                |> Option.map (fun l -> l.StringValues |> List.ofSeq)
+                |> Option.defaultValue []
+                |> List.map (fun s ->
+                    { key = s
+                      requiredScopes = [ anyScope ]
+                      outputScope = CompletionScopeOutput.Variable
+                      desc = None
+                      kind = CompletionCategory.Variable })
 
-        let scopedEffects =
-            linkMap.Values
-            |> Seq.choose (fun s ->
-                s
-                |> function
-                    | :? ScopedEffect as x when x.Type = EffectType.Link && x.Target.IsSome ->
-                        Some
-                            { key = x.Name.GetString()
-                              requiredScopes = x.Scopes
-                              outputScope = Scope x.Target.Value
-                              desc = Some x.Desc
-                              kind = CompletionCategory.Link }
-                    | :? ScopedEffect as x when x.Type = EffectType.Link && x.Target.IsNone ->
-                        Some
-                            { key = x.Name.GetString()
-                              requiredScopes = x.Scopes
-                              outputScope = CompletionScopeOutput.Nothing
-                              desc = Some x.Desc
-                              kind = CompletionCategory.Link }
-                    | _ -> None)
-            |> Seq.toList
+             let scopedEffectsExtra =
+                [ "this"
+                  "root"
+                  "prev"
+                  "prevprev"
+                  "prevprevprev"
+                  "prevprevprevprev"
+                  "from"
+                  "fromfrom"
+                  "fromfromfrom"
+                  "fromfromfromfrom" ]
+                |> List.map (fun s ->
+                    { key = s
+                      requiredScopes = [ anyScope ]
+                      outputScope = Scope anyScope
+                      desc = None
+                      kind = CompletionCategory.Link })
 
-        let valueTriggers =
-            valueTriggerMap.Values
-            |> Seq.choose (fun s ->
-                s
-                |> function
-                    | :? DocEffect as x when x.Type = EffectType.ValueTrigger ->
-                        Some
-                            { key = x.Name.GetString()
-                              requiredScopes = x.Scopes
-                              outputScope = CompletionScopeOutput.Value
-                              desc = Some x.Desc
-                              kind = CompletionCategory.Value }
-                    | _ -> None)
-            |> Seq.toList
-        //        let scopedEffects = scopedEffects @ valueTriggers
-        let scopedEffects = scopedEffects @ scopedEffectsExtra
-        let valueFieldAll = evs @ gevs @ scopedEffects @ vars @ valueTriggers
-        let valueFieldNonGlobal = scopedEffects @ vars @ valueTriggers
-        let scopeFieldAll = evs @ gevs @ scopedEffects
-        let scopeFieldNonGlobal = scopedEffects
-        let variableFieldAll = evs @ gevs @ scopedEffects @ vars
-        let variableFieldNonGlobal = scopedEffects @ vars
-        valueFieldAll, valueFieldNonGlobal, scopeFieldAll, scopeFieldNonGlobal, variableFieldAll, variableFieldNonGlobal
+             let scopedEffects =
+                linkMap.Values
+                |> Seq.choose (fun s ->
+                    s
+                    |> function
+                        | :? ScopedEffect as x when x.Type = EffectType.Link && x.Target.IsSome ->
+                            Some
+                                { key = x.Name.GetString()
+                                  requiredScopes = x.Scopes
+                                  outputScope = Scope x.Target.Value
+                                  desc = Some x.Desc
+                                  kind = CompletionCategory.Link }
+                        | :? ScopedEffect as x when x.Type = EffectType.Link && x.Target.IsNone ->
+                            Some
+                                { key = x.Name.GetString()
+                                  requiredScopes = x.Scopes
+                                  outputScope = CompletionScopeOutput.Nothing
+                                  desc = Some x.Desc
+                                  kind = CompletionCategory.Link }
+                        | _ -> None)
+                |> Seq.toList
+
+             let valueTriggers =
+                valueTriggerMap.Values
+                |> Seq.choose (fun s ->
+                    s
+                    |> function
+                        | :? DocEffect as x when x.Type = EffectType.ValueTrigger ->
+                            Some
+                                { key = x.Name.GetString()
+                                  requiredScopes = x.Scopes
+                                  outputScope = CompletionScopeOutput.Value
+                                  desc = Some x.Desc
+                                  kind = CompletionCategory.Value }
+                        | _ -> None)
+                |> Seq.toList
+
+             let scopedEffects = scopedEffects @ scopedEffectsExtra
+             let valueFieldAll = evs @ gevs @ scopedEffects @ vars @ valueTriggers
+             let valueFieldNonGlobal = scopedEffects @ vars @ valueTriggers
+             let scopeFieldAll = evs @ gevs @ scopedEffects
+             let scopeFieldNonGlobal = scopedEffects
+             let variableFieldAll = evs @ gevs @ scopedEffects @ vars
+             let variableFieldNonGlobal = scopedEffects @ vars
+             valueFieldAll, valueFieldNonGlobal, scopeFieldAll, scopeFieldNonGlobal, variableFieldAll, variableFieldNonGlobal)
+
+    let getValueFields () =
+        let a, ng, _, _, _, _ = completionFieldsLazy.Value
+        a, ng
+
+    let getScopeFields () =
+        let _, _, a, ng, _, _ = completionFieldsLazy.Value
+        a, ng
+
+    let getVariableFields () =
+        let _, _, _, _, a, ng = completionFieldsLazy.Value
+        a, ng
 
     // The snippet body depends only on the rule set, not on the key being inserted;
     // enumerating a type with thousands of ids previously rebuilt the identical body per id.
@@ -604,6 +617,8 @@ type CompletionService
             let createSnippetForClauseWithCustomScopeReq scopeContext i o r key desc kind =
                 createSnippetForClause (scoreFunction scopeContext i o r) innerRules description key
 
+            let scopeFieldAll, scopeFieldNonGlobal = getScopeFields ()
+
             completionDotChainInner key startingContext
             |> convertScopeResToList
                 startingContext
@@ -620,6 +635,8 @@ type CompletionService
             let createSnippetWithScore scopeContext =
                 (fun i o r key desc kind -> Detailed(key, desc, Some(scoreFunction scopeContext i o r key), kind))
 
+            let scopeFieldAll, scopeFieldNonGlobal = getScopeFields ()
+
             completionDotChainInner key startingContext
             |> convertScopeResToList
                 startingContext
@@ -632,6 +649,8 @@ type CompletionService
             let createSnippetWithScore scopeContext =
                 (fun i o r key desc kind -> Detailed(key, desc, Some(scoreFunction scopeContext i o r key), kind))
 
+            let valueFieldAll, valueFieldNonGlobal = getValueFields ()
+
             completionDotChainInner key startingContext
             |> convertScopeResToList
                 startingContext
@@ -643,6 +662,8 @@ type CompletionService
         let completionForRHSVariableChain (key: string) (startingContext: ScopeContext) =
             let createSnippetWithScore scopeContext =
                 (fun i o r key desc kind -> Detailed(key, desc, Some(scoreFunction scopeContext i o r key), kind))
+
+            let variableFieldAll, variableFieldNonGlobal = getVariableFields ()
 
             completionDotChainInner key startingContext
             |> convertScopeResToList
@@ -761,6 +782,7 @@ type CompletionService
                     | LeafRule(IconField(folder), _) -> checkIconField folder |> Array.map keyvalue
                     | LeafRule(LocalisationField _, _) -> [||]
                     | LeafRule(ScopeField _, _) ->
+                        let scopeFieldAll, _ = getScopeFields ()
                         scopeFieldAll
                         |> Seq.map (fun x -> keyvalueWithCustomScopeReq x.requiredScopes x.key)
                         |> Seq.toArray

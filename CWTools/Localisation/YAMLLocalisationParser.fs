@@ -57,14 +57,18 @@ module YAMLLocalisationParser =
 
             list
 
+    let private optBom = optional (skipChar '\uFEFF')
+
     let emptyFile =
-        spaces
+        optBom
+        >>. spaces
         >>. skipMany (attempt comment)
         >>. eof
         >>% { key = ""; entries = LinkedList<Entry>() }
 
     let nonEmptyFile =
-        spaces
+        optBom
+        >>. spaces
         >>. skipMany (attempt comment)
         >>. pipe2 key (manyOption ((attempt comment >>% ValueNone) <|> (entry |>> ValueSome)) .>> eof) (fun k es ->
             { key = k; entries = es })
@@ -72,10 +76,158 @@ module YAMLLocalisationParser =
     let file =
         (attempt emptyFile) <|> nonEmptyFile <?> "file"
 
-    let parseLocFile filepath =
-        runParserOnFile file () filepath System.Text.Encoding.UTF8
+    let private parseLocTextFast (text: string) (name: string) : ParserResult<LocFile, unit> =
+        let len = text.Length
+        let mutable i = 0
+        let mutable line = 1L
+        let mutable col = 1L
 
-    let parseLocText text name = runParserOnString file () name text
+        if len > 0 && text.[0] = '\uFEFF' then
+            i <- 1
+            col <- 2L
+
+        let skipWs () =
+            let mutable cont = true
+            while cont && i < len do
+                let c = text.[i]
+                if c = ' ' || c = '\t' then
+                    i <- i + 1
+                    col <- col + 1L
+                elif c = '\n' then
+                    i <- i + 1
+                    line <- line + 1L
+                    col <- 1L
+                elif c = '\r' then
+                    i <- i + 1
+                    if i < len && text.[i] = '\n' then
+                        i <- i + 1
+                    line <- line + 1L
+                    col <- 1L
+                else
+                    cont <- false
+
+        let skipComment () =
+            i <- i + 1
+            col <- col + 1L
+            let mutable cont = true
+            while cont && i < len do
+                let c = text.[i]
+                if c = '\n' then
+                    i <- i + 1
+                    line <- line + 1L
+                    col <- 1L
+                    cont <- false
+                elif c = '\r' then
+                    i <- i + 1
+                    if i < len && text.[i] = '\n' then
+                        i <- i + 1
+                    line <- line + 1L
+                    col <- 1L
+                    cont <- false
+                else
+                    i <- i + 1
+                    col <- col + 1L
+            skipWs ()
+
+        let readKey () =
+            let start = i
+            let mutable cont = true
+            while cont && i < len do
+                let c = text.[i]
+                if c = ':' then
+                    cont <- false
+                elif c = '\n' then
+                    i <- i + 1
+                    line <- line + 1L
+                    col <- 1L
+                elif c = '\r' then
+                    // FParsec normalizes CRLF inside multi-line keys; fall back on that rare case.
+                    i <- start
+                    cont <- false
+                else
+                    i <- i + 1
+                    col <- col + 1L
+            if i = start || i >= len || text.[i] <> ':' then
+                null
+            else
+                let k = text.Substring(start, i - start)
+                i <- i + 1
+                col <- col + 1L
+                skipWs ()
+                k
+
+        skipWs ()
+        while i < len && text.[i] = '#' do
+            skipComment ()
+
+        if i >= len then
+            Success({ key = ""; entries = ResizeArray<Entry>(0) }, (), Position(name, int64 i, line, col))
+        else
+            let headerKey = readKey ()
+            if isNull headerKey then
+                runParserOnString file () name text
+            else
+                let entries = ResizeArray<Entry>(max 8 (len / 48))
+                let mutable failed = false
+                let mutable cachedFileIdx = -1
+
+                while not failed && i < len do
+                    if text.[i] = '#' then
+                        skipComment ()
+                    else
+                        let sLine = int line
+                        let sCol = int col
+                        let entryKey = readKey ()
+                        if isNull entryKey then
+                            failed <- true
+                        else
+                            let vStart = i
+                            while i < len && text.[i] >= '0' && text.[i] <= '9' do
+                                i <- i + 1
+                                col <- col + 1L
+                            let ver =
+                                if i > vStart then
+                                    let v = text.Substring(vStart, i - vStart)
+                                    skipWs ()
+                                    Some v
+                                else
+                                    None
+                            let dStart = i
+                            while i < len && text.[i] <> '\r' && text.[i] <> '\n' do
+                                i <- i + 1
+                                col <- col + 1L
+                            if i = dStart then
+                                failed <- true
+                            else
+                                let validDesc = text.Substring(dStart, i - dStart)
+                                let eLine = int line
+                                let eCol = int col
+                                skipWs ()
+                                let pos =
+                                    if cachedFileIdx < 0 then
+                                        let r = mkRange name (mkPos sLine sCol) (mkPos eLine eCol)
+                                        cachedFileIdx <- r.FileIndex
+                                        r
+                                    else
+                                        mkFileIndexRange cachedFileIdx (mkPos sLine sCol) (mkPos eLine eCol)
+                                entries.Add(
+                                    { key = entryKey
+                                      value = ver
+                                      desc = validDesc
+                                      position = pos
+                                      errorRange = None }
+                                )
+
+                if failed then
+                    runParserOnString file () name text
+                else
+                    Success({ key = headerKey; entries = entries }, (), Position(name, int64 i, line, col))
+
+    let parseLocFile filepath =
+        let text = File.ReadAllText(filepath, System.Text.Encoding.UTF8)
+        parseLocTextFast text filepath
+
+    let parseLocText text name = parseLocTextFast text name
 
     type YAMLLocalisationService<'L>(files: (string * string) list, keyToLanguage, gameLang) =
         let mutable results: Results =

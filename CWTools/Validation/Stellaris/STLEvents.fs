@@ -101,131 +101,15 @@ module STLEventValidation =
         directCalls @ projectTargets
 
     /// Substitute parameters in a string. Parameters are in the form $PARAM$ or $PARAM|default$
-    let private parameterPattern =
-        System.Text.RegularExpressions.Regex(@"\$([^$|]+)(?:\|([^$]*))?\$", System.Text.RegularExpressions.RegexOptions.Compiled)
-
-    let private parameterName (text: string) =
-        let pipeIndex = text.IndexOf('|')
-        if pipeIndex >= 0 then text.Substring(0, pipeIndex) else text
-
-    let private normalizeParameterKey (key: string) =
-        key.Trim().Trim('$') |> parameterName
-
-    let substituteParams (paramList: (string * string) list) (text: string) : string =
-        let values =
-            paramList
-            |> List.choose (fun (param, value) ->
-                let name = normalizeParameterKey param
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofList
-
-        parameterPattern.Replace(
-            text,
-            System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                | None -> m.Value)
-        )
-
-    let private eventTargetName (value: string) =
-        let prefix = "event_target:"
-        let mutable raw = value.Trim()
-
-        while raw.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) do
-            raw <- raw.Substring(prefix.Length)
-
-        let atIndex = raw.IndexOf('@')
-        let dotIndex = raw.IndexOf('.')
-        let name =
-            if atIndex >= 0 && (dotIndex < 0 || dotIndex > atIndex) then
-                raw
-            else if dotIndex >= 0 then
-                raw.Substring(0, dotIndex)
-            else
-                raw
-
-        if name.EndsWith('?') then name.Substring(0, name.Length - 1) else name
-
-    let findAllUsedEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let targetFromString (k: string) = 
-                    substituteParams parameters (eventTargetName k) |> eventTargetName
-
-                let inner (children: string list) (leaf: Leaf) =
-                    let value = leaf.Value.ToRawString()
-
-                    if value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) then
-                        (value |> targetFromString) :: children
-                    else
-                        children
-
-                let innerValues = x.Leaves |> Seq.fold inner children
-
-                match x.Key with
-                | k when k.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase) ->
-                    (targetFromString k) :: innerValues
-                | _ -> innerValues
-            )
-        event |> (foldNode7 fNode) |> Set.ofList
-
-    let findAllUsedEventTargets (event: Node) =
-        findAllUsedEventTargetsWithParams [] event
-
-    let findAllSavedEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let inner (leaf: Leaf) =
-                    if leaf.Key == "save_event_target_as" then
-                        let value = leaf.Value.ToRawString()
-                        Some(substituteParams parameters value)
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine ([] : string list)) |> Set.ofList
-
-    let findAllSavedEventTargets (event: Node) =
-        findAllSavedEventTargetsWithParams [] event
-
-    let findAllExistsEventTargetsWithParams (parameters: (string * string) list) (event: Node) =
-        let fNode =
-            (fun (x: Node) (children: string list) ->
-                let inner (leaf: Leaf) =
-                    let value = leaf.Value.ToRawString()
-                    if
-                        leaf.Key == "exists"
-                        && value.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase)
-                    then
-                        Some(substituteParams parameters (eventTargetName value) |> eventTargetName)
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine ([] : string list)) |> Set.ofList
-
-    let findAllExistsEventTargets (event: Node) =
-        findAllExistsEventTargetsWithParams [] event
-
-    let findAllSavedGlobalEventTargets (event: Node) =
-        let fNode =
-            (fun (x: Node) children ->
-                let inner (leaf: Leaf) =
-                    if leaf.Key == "save_global_event_target_as" then
-                        Some(leaf.Value.ToRawString())
-                    else
-                        None
-
-                (x.Values |> List.choose inner) @ children)
-
-        let fCombine = (@)
-        event |> (foldNode2 fNode fCombine []) |> Set.ofList
+    let substituteParams = STLProcess.substituteParams
+    let private eventTargetName = STLProcess.eventTargetName
+    let findAllUsedEventTargetsWithParams = STLProcess.findAllUsedEventTargetsWithParams
+    let findAllUsedEventTargets = STLProcess.findAllUsedEventTargets
+    let findAllSavedEventTargetsWithParams = STLProcess.findAllSavedEventTargetsWithParams
+    let findAllSavedEventTargets = STLProcess.findAllSavedEventTargets
+    let findAllExistsEventTargetsWithParams = STLProcess.findAllExistsEventTargetsWithParams
+    let findAllExistsEventTargets = STLProcess.findAllExistsEventTargets
+    let findAllSavedGlobalEventTargets = STLProcess.findAllSavedGlobalEventTargets
 
     /// Local and global event targets saved by scripted-effect calls inside an
     /// arbitrary effect block, with call-site parameters substituted (e.g.
@@ -281,29 +165,35 @@ module STLEventValidation =
 
             substituteAndFilter id effect.SavedEventTargets, substituteAndFilter eventTargetName effect.UsedEventTargets
 
+        let effectsFirstByLower =
+            let d = System.Collections.Generic.Dictionary<int, ScriptedEffect>()
+            for eff in effects do
+                if not (d.ContainsKey eff.Name.lower) then
+                    d.[eff.Name.lower] <- eff
+            d
+
         let fNode =
             (fun (x: Node) (s, u) ->
                 let inner (leaf: Leaf) =
-                    effects
-                    |> List.tryFind (fun e -> leaf.KeyId.lower = e.Name.lower)
-                    |> Option.map (fun e ->
+                    match effectsFirstByLower.TryGetValue leaf.KeyId.lower with
+                    | true, e ->
                         let callParams =
                             x.Nodes
                             |> Seq.tryFind (fun n -> n.KeyId.lower = leaf.KeyId.lower)
                             |> Option.map extractCallParams
                             |> Option.defaultValue []
 
-                        getScriptedEffectTargets callParams e)
+                        Some(getScriptedEffectTargets callParams e)
+                    | false, _ -> None
 
                 let leafTargets =
                     x.Values
                     |> List.choose inner
 
                 let nodeTargets =
-                    effects
-                    |> List.tryFind (fun e -> x.KeyId.lower = e.Name.lower)
-                    |> Option.map (getScriptedEffectTargets (extractCallParams x))
-                    |> Option.toList
+                    match effectsFirstByLower.TryGetValue x.KeyId.lower with
+                    | true, e -> [ getScriptedEffectTargets (extractCallParams x) e ]
+                    | false, _ -> []
 
                 (leafTargets @ nodeTargets)
                 |> List.fold (fun (s, u) (s2, u2) ->
@@ -514,42 +404,49 @@ module STLEventValidation =
         // current |> List.iter (fun (e, s, u, r) -> log "event %s is missing %A" (e.ID) (Set.difference u s))
         // current |> List.iter (fun (e, os, s, u, r, ox, x) -> log "%s %A %A %A %A" e.ID s u r x;)
 
-        let computeUnresolved (expected: Set<string>) (u: Set<string>) =
-            let dynamicPrefixes = CWTools.Utilities.Utils2.PrefixOptimisedStringSet()
-            expected |> Set.iter (fun (t: string) ->
-                let parts = t.Split('@', 2)
-                if parts.Length > 1 && parts.[0].Length > 0 then
-                    dynamicPrefixes.Add(parts.[0])
+        let globalDynamicPrefixes =
+            let trie = CWTools.Utilities.Utils2.PrefixOptimisedStringSet()
+            globals |> Set.iter (fun (t: string) ->
+                let atIdx = t.IndexOf('@')
+                if atIdx > 0 then trie.Add(t.Substring(0, atIdx))
             )
-            u |> Set.filter (fun usedTarget ->
-                if expected.Contains(usedTarget) then false
-                else
-                    let matched = dynamicPrefixes.LongestPrefixMatch(usedTarget.AsSpan())
-                    String.IsNullOrEmpty(matched) || usedTarget.Length = matched.Length
-            )
+            trie
+
+        let matchesDynamicPrefix (usedTarget: string) (local1: Set<string>) (local2: Set<string>) =
+            let matched = globalDynamicPrefixes.LongestPrefixMatch(usedTarget.AsSpan())
+            if not (String.IsNullOrEmpty matched) && usedTarget.Length > matched.Length then true
+            else
+                let hasIn (set: Set<string>) =
+                    set |> Set.exists (fun (t: string) ->
+                        let atIdx = t.IndexOf('@')
+                        atIdx > 0
+                        && usedTarget.Length > atIdx
+                        && usedTarget.AsSpan().StartsWith(t.AsSpan(0, atIdx), StringComparison.OrdinalIgnoreCase))
+                hasIn local1 || hasIn local2
+
+        let computeUnresolvedParts (s: Set<string>) (x: Set<string>) (u: Set<string>) =
+            if u.IsEmpty then Set.empty
+            else
+                u |> Set.filter (fun usedTarget ->
+                    not (globals.Contains usedTarget || s.Contains usedTarget || x.Contains usedTarget || matchesDynamicPrefix usedTarget s x))
 
         let missing =
             current
             |> List.filter (fun (e, os, s, u, r, ox, x) ->
-                let expected = Set.union (Set.union s x) globals
-                not (computeUnresolved expected u |> Set.isEmpty))
+                not (computeUnresolvedParts s x u |> Set.isEmpty))
 
         let maybeMissing =
             current
             |> List.filter (fun (e, os, s, u, r, ox, x) ->
-                let expectedLocal = Set.union s globals
-                let expectedGlobal = Set.union (Set.union s x) globals
-                not (computeUnresolved expectedLocal u |> Set.isEmpty)
-                && (computeUnresolved expectedGlobal u |> Set.isEmpty))
+                not (computeUnresolvedParts s Set.empty u |> Set.isEmpty)
+                && (computeUnresolvedParts s x u |> Set.isEmpty))
 
         let createError ((eid, e): string * Node, os, s, u, _, _, x) =
-            let expected = Set.union (Set.union s x) globals
-            let needed = computeUnresolved expected u |> Set.toList |> String.concat ", "
+            let needed = computeUnresolvedParts s x u |> Set.toList |> String.concat ", "
             Invalid(Guid.NewGuid(), [ inv (ErrorCodes.UnsavedEventTarget eid needed) e ])
 
         let createWarning ((eid, e): string * Node, os, s, u, _, _, _) =
-            let expected = Set.union s globals
-            let needed = computeUnresolved expected u |> Set.toList |> String.concat ", "
+            let needed = computeUnresolvedParts s Set.empty u |> Set.toList |> String.concat ", "
             Invalid(Guid.NewGuid(), [ inv (ErrorCodes.MaybeUnsavedEventTarget eid needed) e ])
 
         missing <&!&> createError <&&> (maybeMissing <&!&> createWarning)

@@ -485,7 +485,7 @@ module rec NewScope =
         override x.GetHashCode() = tag.GetHashCode()
 
         interface IComparable<Scope> with
-            member this.CompareTo scope = scope.Tag.CompareTo tag
+            member this.CompareTo scope = tag.CompareTo scope.Tag
 
         interface IComparable with
             member this.CompareTo target =

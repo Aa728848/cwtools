@@ -30,7 +30,6 @@
         <Compile Include="Localisation/CK2Localisation.fs"/>
         <Compile Include="Localisation/VIC2Localisation.fs"/>
         <Compile Include="Process/Process.fs"/>
-        <Compile Include="Process/CK2Process.fs"/>
         <Compile Include="Process/Scopes/Scopes.fs"/>
         <Compile Include="Process/Localisation/ChangeLocScope.fs"/>
         <Compile Include="Process/Localisation/HOI4LocalisationScopes.fs"/>

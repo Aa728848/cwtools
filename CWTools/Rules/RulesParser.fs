@@ -1698,7 +1698,7 @@ module private RulesParserImpl =
             function
             | TypeRule(name, rule) -> TypeRule(name, cataRule [] rule)
             | AliasRule(name, rule) -> AliasRule(name, cataRule [] rule)
-            | SingleAliasRule(name, rule) -> SingleAliasRule(name, cataRule [] rule)
+            | SingleAliasRule(name, rule) -> SingleAliasRule(name, cataRule [ name ] rule)
 
         rules |> Array.map rulesMapper
 

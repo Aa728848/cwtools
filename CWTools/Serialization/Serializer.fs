@@ -198,194 +198,66 @@ let serializeGame<'T when 'T :> ComputedData> (config: GameSerializationConfig<'
     compressAndWriteToFile compression pickle filename
     filename
 
-let serializeSTL folder outputFileName compression =
+let private mkSerializeGame<'T when 'T :> ComputedData>
+    scriptFolders
+    gameName
+    defaultFilename
+    compute
+    computeUpdate
+    rmPrimaryEncoding
+    rmSecondaryEncoding
+    supportsDLC
+    encodingFlag
+    folder
+    outputFileName
+    compression
+    =
     let config =
-        { scriptFolders = STLConstants.scriptFolders
-          gameName = "stellaris"
-          defaultFilename = "stl.cwb"
+        { scriptFolders = scriptFolders
+          gameName = gameName
+          defaultFilename = defaultFilename
           computeData =
             fun computefun _ ->
-                ResourceManager<STLComputedData>(
-                    STL.computeSTLData computefun,
-                    STL.computeSTLDataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    true
+                ResourceManager<'T>(
+                    compute computefun,
+                    computeUpdate computefun,
+                    rmPrimaryEncoding,
+                    rmSecondaryEncoding,
+                    encodingFlag
                 )
-          supportsDLC = false
+          supportsDLC = supportsDLC
           primaryEncoding = Encoding.UTF8
           secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = true }
+          encodingFlag = encodingFlag }
 
     serializeGame config folder outputFileName compression
+
+let serializeSTL folder outputFileName compression =
+    mkSerializeGame<STLComputedData> STLConstants.scriptFolders "stellaris" "stl.cwb" STL.computeSTLData STL.computeSTLDataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false true folder outputFileName compression
 
 let serializeEU4 folder outputFileName compression =
-    let config =
-        { scriptFolders = EU4Constants.scriptFolders
-          gameName = "europa universalis iv"
-          defaultFilename = "eu4.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<EU4ComputedData>(
-                    EU4.computeEU4Data computefun,
-                    EU4.computeEU4DataUpdate computefun,
-                    Encoding.GetEncoding(1252),
-                    Encoding.UTF8,
-                    false
-                )
-          supportsDLC = true
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<EU4ComputedData> EU4Constants.scriptFolders "europa universalis iv" "eu4.cwb" EU4.computeEU4Data EU4.computeEU4DataUpdate (Encoding.GetEncoding(1252)) Encoding.UTF8 true false folder outputFileName compression
 
 let serializeHOI4 folder outputFileName compression =
-    let config =
-        { scriptFolders = HOI4Constants.scriptFolders
-          gameName = "hearts of iron iv"
-          defaultFilename = "hoi4.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<HOI4ComputedData>(
-                    computeHOI4Data computefun,
-                    computeHOI4DataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = true
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<HOI4ComputedData> HOI4Constants.scriptFolders "hearts of iron iv" "hoi4.cwb" computeHOI4Data computeHOI4DataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) true false folder outputFileName compression
 
 let serializeCK2 folder outputFileName compression =
-    let config =
-        { scriptFolders = CK2Constants.scriptFolders
-          gameName = "crusader kings ii"
-          defaultFilename = "ck2.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<CK2ComputedData>(
-                    computeCK2Data computefun,
-                    computeCK2DataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<CK2ComputedData> CK2Constants.scriptFolders "crusader kings ii" "ck2.cwb" computeCK2Data computeCK2DataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let serializeIR folder outputFileName compression =
-    let config =
-        { scriptFolders = IRConstants.scriptFolders
-          gameName = "imperator"
-          defaultFilename = "ir.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<IRComputedData>(
-                    Compute.Jomini.computeJominiData computefun,
-                    Compute.Jomini.computeJominiDataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<IRComputedData> IRConstants.scriptFolders "imperator" "ir.cwb" Compute.Jomini.computeJominiData Compute.Jomini.computeJominiDataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let serializeCK3 folder outputFileName compression =
-    let config =
-        { scriptFolders = CK3Constants.scriptFolders
-          gameName = "crusader kings iii"
-          defaultFilename = "ck3.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<CK3ComputedData>(
-                    Compute.Jomini.computeJominiData computefun,
-                    Compute.Jomini.computeJominiDataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<CK3ComputedData> CK3Constants.scriptFolders "crusader kings iii" "ck3.cwb" Compute.Jomini.computeJominiData Compute.Jomini.computeJominiDataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let serializeVIC3 folder outputFileName compression =
-    let config =
-        { scriptFolders = VIC3Constants.scriptFolders
-          gameName = "victoria 3"
-          defaultFilename = "vic3.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<VIC3ComputedData>(
-                    Compute.Jomini.computeJominiData computefun,
-                    Compute.Jomini.computeJominiDataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<VIC3ComputedData> VIC3Constants.scriptFolders "victoria 3" "vic3.cwb" Compute.Jomini.computeJominiData Compute.Jomini.computeJominiDataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let serializeVIC2 folder outputFileName compression =
-    let config =
-        { scriptFolders = VIC2Constants.scriptFolders
-          gameName = "victoria 2"
-          defaultFilename = "vic2.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<VIC2ComputedData>(
-                    computeVIC2Data computefun,
-                    computeVIC2DataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<VIC2ComputedData> VIC2Constants.scriptFolders "victoria 2" "vic2.cwb" computeVIC2Data computeVIC2DataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let serializeEU5 folder outputFileName compression =
-    let config =
-        { scriptFolders = EU5Constants.scriptFolders
-          gameName = "Europa Universalis V"
-          defaultFilename = "eu5.cwb"
-          computeData =
-            fun computefun _ ->
-                ResourceManager<EU5ComputedData>(
-                    Compute.Jomini.computeJominiData computefun,
-                    Compute.Jomini.computeJominiDataUpdate computefun,
-                    Encoding.UTF8,
-                    Encoding.GetEncoding(1252),
-                    false
-                )
-          supportsDLC = false
-          primaryEncoding = Encoding.UTF8
-          secondaryEncoding = Encoding.GetEncoding(1252)
-          encodingFlag = false }
-
-    serializeGame config folder outputFileName compression
+    mkSerializeGame<EU5ComputedData> EU5Constants.scriptFolders "Europa Universalis V" "eu5.cwb" Compute.Jomini.computeJominiData Compute.Jomini.computeJominiDataUpdate Encoding.UTF8 (Encoding.GetEncoding(1252)) false false folder outputFileName compression
 
 let deserialize path =
     match File.Exists path, Path.GetExtension path with

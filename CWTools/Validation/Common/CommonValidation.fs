@@ -19,6 +19,35 @@ module CommonValidation =
         Regex(@"\$([^$|]+)(?:\|([^$]*))?\$", RegexOptions.Compiled)
 
     let internal applyBracketConditionals (parameters: (string * string) list) (children: Child array) =
+        let mutable hasBracketMarker = false
+        let mutable idx = 0
+
+        while not hasBracketMarker && idx < children.Length do
+            match children.[idx] with
+            | LeafValueC lv ->
+                let t = lv.ValueText
+                if t.IndexOf('[') >= 0 || t.IndexOf(']') >= 0 then
+                    hasBracketMarker <- true
+            | NodeC n ->
+                if n.Key.IndexOf("[[", StringComparison.Ordinal) >= 0 then
+                    hasBracketMarker <- true
+            | LeafC l ->
+                if l.Key.IndexOf("[[", StringComparison.Ordinal) >= 0 then
+                    hasBracketMarker <- true
+                else
+                    match l.Value with
+                    | Value.String s ->
+                        let str = s.GetString()
+                        if str.Length > 1 && str.[str.Length - 1] = ']' then
+                            hasBracketMarker <- true
+                    | _ -> ()
+            | _ -> ()
+
+            idx <- idx + 1
+
+        if not hasBracketMarker then
+            children
+        else
         let values =
             parameters
             |> Seq.choose (fun (key, value) ->
@@ -328,7 +357,7 @@ module CommonValidation =
 
             sb.ToString()
 
-    let private replaceScriptedParameters (parameters: (string * string) seq) (text: string) =
+    let private createScriptedParameterReplacer (parameters: (string * string) seq) =
         let values =
             parameters
             |> Seq.choose (fun (key, value) ->
@@ -336,20 +365,92 @@ module CommonValidation =
                 if String.IsNullOrWhiteSpace name then None else Some(name, value))
             |> Map.ofSeq
 
-        // First resolve inline [[PARAM]content] conditional blocks
-        // (consistent with AST-level order: brackets first, then $PARAM$)
-        let afterBrackets = resolveInlineBracketConditionals values text
+        fun (text: string) ->
+            if String.IsNullOrEmpty text then
+                text
+            else
+                let hasBrackets = text.IndexOf("[[", StringComparison.Ordinal) >= 0
+                let hasDollar = text.IndexOf('$') >= 0
 
-        // Then replace $PARAM$ references
-        scriptedParameterPattern.Replace(
-            afterBrackets,
-            MatchEvaluator(fun m ->
-                let name = m.Groups.[1].Value
-                match values |> Map.tryFind name with
-                | Some value -> value
-                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                | None -> m.Value)
-        )
+                if not hasBrackets && not hasDollar then
+                    text
+                else
+                    // First resolve inline [[PARAM]content] conditional blocks
+                    // (consistent with AST-level order: brackets first, then $PARAM$)
+                    let afterBrackets =
+                        if hasBrackets then resolveInlineBracketConditionals values text else text
+
+                    if afterBrackets.IndexOf('$') < 0 then
+                        afterBrackets
+                    else
+                        // Then replace $PARAM$ references
+                        scriptedParameterPattern.Replace(
+                            afterBrackets,
+                            MatchEvaluator(fun m ->
+                                let name = m.Groups.[1].Value
+                                match values |> Map.tryFind name with
+                                | Some value -> value
+                                | None when m.Groups.[2].Success -> m.Groups.[2].Value
+                                | None -> m.Value)
+                        )
+
+    let rec private foldOverScriptedNode (parameters: (string * string) list) (stringReplacer: string -> string) (node: Node) =
+        let updatedChildren = applyBracketConditionals parameters node.AllArray
+
+        if not (obj.ReferenceEquals(updatedChildren, node.AllArray)) then
+            node.AllArray <- updatedChildren
+
+        let nodeKey = node.Key
+        let newNodeKey = stringReplacer nodeKey
+
+        if not (obj.ReferenceEquals(newNodeKey, nodeKey)) && newNodeKey <> nodeKey then
+            node.Key <- newNodeKey
+
+        let children = node.AllArray
+
+        for i = 0 to children.Length - 1 do
+            match children.[i] with
+            | LeafC l ->
+                let leafKey = l.Key
+                let newLeafKey = stringReplacer leafKey
+
+                if not (obj.ReferenceEquals(newLeafKey, leafKey)) && newLeafKey <> leafKey then
+                    l.Key <- newLeafKey
+
+                match l.Value with
+                | Value.String s ->
+                    let raw = s.GetString()
+                    let replaced = stringReplacer raw
+
+                    if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                        l.Value <- String(StringResource.stringManager.InternIdentifierToken replaced)
+                | Value.QString s ->
+                    let raw = s.GetString()
+                    let replaced = stringReplacer raw
+
+                    if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                        l.Value <- QString(StringResource.stringManager.InternIdentifierToken replaced)
+                | _ -> ()
+            | LeafValueC l ->
+                match l.Value with
+                | Value.String s ->
+                    let raw = s.GetString()
+                    let replaced = stringReplacer raw
+
+                    if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                        l.Value <- String(StringResource.stringManager.InternIdentifierToken replaced)
+                | Value.QString s ->
+                    let raw = s.GetString()
+                    let replaced = stringReplacer raw
+
+                    if not (obj.ReferenceEquals(replaced, raw)) && replaced <> raw then
+                        l.Value <- QString(StringResource.stringManager.InternIdentifierToken replaced)
+                | _ -> ()
+            | NodeC child -> foldOverScriptedNode parameters stringReplacer child
+            | _ -> ()
+
+    let private replaceScriptedParameters (parameters: (string * string) seq) (text: string) =
+        (createScriptedParameterReplacer parameters) text
 
     let private splitScriptValueParameterParts (text: string) =
         let parts = ResizeArray<string>()
@@ -543,30 +644,37 @@ module CommonValidation =
         (globalVarValues: Map<string, string>)
         =
         try
+            let isScriptVarRef (s: string) =
+                s.Length > 0
+                && s.[0] = '@'
+                && not (s.StartsWith("@[", StringComparison.Ordinal))
+                && not (s.StartsWith(@"@\[", StringComparison.Ordinal))
+                && s.IndexOf('$') < 0
+
             let rec collectVars (node: Node) acc =
-                let acc =
-                    if node.Key.StartsWith("@") && not (node.Key.StartsWith("@[")) && not (node.Key.StartsWith(@"@\[")) && not (node.Key.Contains("$")) then
+                let mutable acc =
+                    if isScriptVarRef node.Key then
                         (node.Key, node.Position) :: acc
                     else
                         acc
-                let acc =
-                    node.Leaves
-                    |> Seq.fold (fun a leaf ->
+                let arr = node.AllArray
+                for i = 0 to arr.Length - 1 do
+                    match arr.[i] with
+                    | LeafC leaf ->
                         let valText = leaf.Value.ToString()
-                        if valText.StartsWith("@") && not (valText.StartsWith("@[")) && not (valText.StartsWith(@"@\[")) && not (valText.Contains("$")) then
-                            (valText, leaf.Position) :: a
-                        else
-                            a) acc
-                node.All
-                |> Seq.choose (function
-                    | NodeC child -> Some child
-                    | _ -> None)
-                |> Seq.fold (fun a child -> collectVars child a) acc
+                        if isScriptVarRef valText then
+                            acc <- (valText, leaf.Position) :: acc
+                    | _ -> ()
+                for i = 0 to arr.Length - 1 do
+                    match arr.[i] with
+                    | NodeC child -> acc <- collectVars child acc
+                    | _ -> ()
+                acc
             let allVarsWithPos = collectVars n []
             allVarsWithPos
             |> List.choose (fun (v, pos) ->
                 // Skip @[ array access syntax - this is not a scripted variable
-                if v.StartsWith("@[") || v.StartsWith(@"@\[") then
+                if v.StartsWith("@[", StringComparison.Ordinal) || v.StartsWith(@"@\[", StringComparison.Ordinal) then
                     None
                 elif ScriptedVariableResolution.isKnownVariable globalVarNames globalVarValues v then
                     None
@@ -606,25 +714,40 @@ module CommonValidation =
 
             let globalVarValues = snap.globalVarValues
 
-            let variableScopeForFile filename =
-                match snap.fileLocalVariables |> Map.tryFind filename with
-                | Some localVars ->
-                    let names =
-                        Set.union globalVarNames (localVars |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-                    let values =
-                        localVars |> Map.fold (fun acc key value -> Map.add key value acc) globalVarValues
-                    names, values
-                | None -> globalVarNames, globalVarValues
+            let mergedScopeCache =
+                System.Collections.Concurrent.ConcurrentDictionary<string option * string option, Set<string> * Map<string, string>>()
 
-            let mergeVariableScopes (leftNames, leftValues) (rightNames, rightValues) =
-                let values =
-                    rightValues
-                    |> Map.fold (fun acc key value -> Map.add key value acc) leftValues
-                Set.union leftNames rightNames, values
+            let localKeyForFile filename =
+                if snap.fileLocalVariables |> Map.containsKey filename then Some filename else None
+
+            let mergedVariableScope (defKey: string option) (callKey: string option) =
+                match defKey, callKey with
+                | None, None -> globalVarNames, globalVarValues
+                | _ ->
+                    mergedScopeCache.GetOrAdd(
+                        (defKey, callKey),
+                        fun (dk, ck) ->
+                            let applyLocals (names, values) keyOpt =
+                                match keyOpt |> Option.bind (fun f -> snap.fileLocalVariables |> Map.tryFind f) with
+                                | Some localVars ->
+                                    localVars
+                                    |> Map.fold
+                                        (fun (accNames, accValues) key value ->
+                                            Set.add key accNames, Map.add key value accValues)
+                                        (names, values)
+                                | None -> names, values
+
+                            (globalVarNames, globalVarValues)
+                            |> fun acc -> applyLocals acc dk
+                            |> fun acc -> applyLocals acc ck
+                    )
+
+            let tryFindCallerVar filename varName =
+                match snap.fileLocalVariables |> Map.tryFind filename |> Option.bind (Map.tryFind varName) with
+                | Some v -> Some v
+                | None -> globalVarValues |> Map.tryFind varName
 
             let findParams (pos: range) =
-                let _, callerVariableValues = variableScopeForFile pos.FileName
-
                 match entityMap |> Map.tryFind pos.FileName with
                 | Some e -> ScriptedParamsSnapshot.findNodeInEntity e pos
                 | None -> None
@@ -637,7 +760,7 @@ module CommonValidation =
                             if rawValue.StartsWith("@", StringComparison.Ordinal)
                                && not (rawValue.StartsWith("@[", StringComparison.Ordinal))
                                && not (rawValue.StartsWith(@"@\[", StringComparison.Ordinal)) then
-                                match callerVariableValues |> Map.tryFind rawValue with
+                                match tryFindCallerVar pos.FileName rawValue with
                                 | Some numericValue -> numericValue
                                 | None -> rawValue
                             else rawValue
@@ -695,55 +818,52 @@ module CommonValidation =
                         node,
                         allRefs |> Map.tryFind (scriptedType, name) |> Option.defaultValue [])
 
-                let stringReplace (seParams: (string * string) list) (key: string) =
-                    replaceScriptedParameters seParams key
+                let computeRawErrors =
+                    let cache =
+                        System.Collections.Concurrent.ConcurrentDictionary<Node, System.Collections.Concurrent.ConcurrentDictionary<string * (string * string) list option * string option * string option, CWError list>>(HashIdentity.Reference)
 
-                let rec foldOverNode parameters stringReplacer (node: Node) =
-                    // eprintfn "fov %A" node.Key
-                    node.AllArray <- applyBracketConditionals parameters node.AllArray
-                    node.Key <- stringReplacer node.Key
+                    fun (scriptedType: string, logicalpath: string, node: Node, seParams: (string * string) list option, defLocalKey: string option, callLocalKey: string option) ->
+                        let byNode =
+                            cache.GetOrAdd(
+                                node,
+                                fun _ -> System.Collections.Concurrent.ConcurrentDictionary<_, _>()
+                            )
 
-                    node.Leaves
-                    |> Seq.iter (fun (l: Leaf) ->
-                        l.Key <- stringReplacer l.Key
+                        byNode.GetOrAdd(
+                            (scriptedType, seParams, defLocalKey, callLocalKey),
+                            fun _ ->
+                                let newNode = CWTools.Process.STLProcess.cloneNode node
+                                let rootNode = Node("root")
+                                rootNode.AllArray <- [| NodeC newNode |]
 
-                        l.Value
-                        |> (function
-                        | Value.String s ->
-                            l.Value <-
-                                String(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | Value.QString s ->
-                            l.Value <-
-                                QString(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | _ -> ()))
+                                let seParamsList = seParams |> Option.defaultValue []
+                                let replacer = createScriptedParameterReplacer seParamsList
+                                foldOverScriptedNode seParamsList replacer newNode
 
-                    node.LeafValues
-                    |> Seq.iter (fun (l: LeafValue) ->
-                        l.Value
-                        |> (function
-                        | Value.String s ->
-                            l.Value <-
-                                String(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | Value.QString s ->
-                            l.Value <-
-                                QString(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | _ -> ()))
+                                let variableNames, variableValues = mergedVariableScope defLocalKey callLocalKey
+                                let varValidation =
+                                    validateVariablesInExpandedNode logicalpath newNode node.Position variableNames variableValues
+                                let ruleRes = rv.ManualRuleValidate(logicalpath, rootNode)
 
-                    node.Nodes |> Seq.iter (foldOverNode parameters stringReplacer)
+                                let rawErrs =
+                                    match varValidation, ruleRes with
+                                    | OK, OK -> []
+                                    | OK, Invalid(_, innerErrs) -> innerErrs
+                                    | Invalid(_, varInv), OK -> varInv
+                                    | Invalid(_, varInv), Invalid(_, resInv) -> varInv @ resInv
 
-                let validateSESpecific
+                                if rawErrs.IsEmpty || scriptedType <> "scripted_trigger" then
+                                    rawErrs
+                                else
+                                    rawErrs
+                                    |> List.map (fun e ->
+                                        if isInsideLogicalOrBranch newNode e.range then
+                                            { e with severity = max e.severity Severity.Warning }
+                                        else
+                                            e)
+                        )
+
+                let memoizeValidation
                     (
                         scriptedType: string,
                         name: string,
@@ -752,79 +872,42 @@ module CommonValidation =
                         callSite: range,
                         seParams: (string * string) list option
                     ) =
-                    let newNode = CWTools.Process.STLProcess.cloneNode node
-                    let rootNode = Node("root")
-                    rootNode.AllArray <- [| NodeC newNode |]
+                    let defLocalKey = localKeyForFile node.Position.FileName
+                    let callLocalKey = localKeyForFile callSite.FileName
+                    let rawErrs = computeRawErrors (scriptedType, logicalpath, node, seParams, defLocalKey, callLocalKey)
 
-                    let seParams = seParams |> Option.defaultValue []
-                    foldOverNode seParams (stringReplace seParams) newNode
-                    // eprintfn "%A %A" (CKPrinter.api.prettyPrintStatements newNode.ToRaw) (seParams)
-                    // Validate variables after parameter substitution
-                    let variableNames, variableValues =
-                        mergeVariableScopes
-                            (variableScopeForFile node.Position.FileName)
-                            (variableScopeForFile callSite.FileName)
-                    let varValidation =
-                        validateVariablesInExpandedNode logicalpath newNode callSite variableNames variableValues
-                    let ruleRes = rv.ManualRuleValidate(logicalpath, rootNode)
-                    // eprintfn "%A %A" logicalpath res
-                    let scriptedKind =
-                        match scriptedType with
-                        | "scripted_trigger" -> "scripted trigger"
-                        | _ -> "scripted effect"
+                    match rawErrs with
+                    | [] -> OK
+                    | errs ->
+                        let scriptedKind =
+                            match scriptedType with
+                            | "scripted_trigger" -> "scripted trigger"
+                            | _ -> "scripted effect"
 
-                    let relocate (errs: CWError list) =
-                        errs
-                        |> List.map (fun e ->
-                            { e with
-                                range = callSite
-                                keyLength = name.Length
-                                message =
-                                    sprintf "This call of %s %s results in an error: %s" scriptedKind name e.message
-                                relatedErrors =
-                                    Some
-                                        [ { location = e.range
-                                            message = sprintf "Related source: definition of %s %s" scriptedKind name } ] })
+                        let definitionHint =
+                            { code = "CW274D"
+                              severity = Severity.Information
+                              range = node.Position
+                              keyLength = name.Length
+                              message =
+                                sprintf "This %s %s results in an error when expanded at a call site" scriptedKind name
+                              data = None
+                              relatedErrors = Some [ { location = callSite; message = sprintf "Call site of %s" name } ] }
 
-                    let definitionHint =
-                        { code = "CW274D"
-                          severity = Severity.Information
-                          range = node.Position
-                          keyLength = name.Length
-                          message =
-                            sprintf "This %s %s results in an error when expanded at a call site" scriptedKind name
-                          data = None
-                          relatedErrors = Some [ { location = callSite; message = sprintf "Call site of %s" name } ] }
-
-                    let capTriggerOrBranchErrorsAtWarning (errs: CWError list) =
-                        if scriptedType <> "scripted_trigger" then
-                            errs
-                        else
+                        let relocated =
                             errs
                             |> List.map (fun e ->
-                                if isInsideLogicalOrBranch newNode e.range then
-                                    { e with severity = max e.severity Severity.Warning }
-                                else
-                                    e)
+                                { e with
+                                    range = callSite
+                                    keyLength = name.Length
+                                    message =
+                                        sprintf "This call of %s %s results in an error: %s" scriptedKind name e.message
+                                    relatedErrors =
+                                        Some
+                                            [ { location = e.range
+                                                message = sprintf "Related source: definition of %s %s" scriptedKind name } ] })
 
-                    let combined =
-                        match varValidation, ruleRes with
-                        | OK, OK -> OK
-                        | OK, Invalid(_, innerErrs) ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate (capTriggerOrBranchErrorsAtWarning innerErrs))
-                        | Invalid(_, varInv), OK ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate (capTriggerOrBranchErrorsAtWarning varInv))
-                        | Invalid(_, varInv), Invalid(_, resInv) ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate (capTriggerOrBranchErrorsAtWarning (varInv @ resInv)))
-
-                    combined
-
-                let memoizeValidation =
-                    let keyFun =
-                        (fun (scriptedType, _, _, node: Node, callSite, seParams) ->
-                            (scriptedType, node.Position, callSite, seParams))
-                    let memFun = validateSESpecific
-                    memoize keyFun memFun
+                        Invalid(System.Guid.NewGuid(), definitionHint :: relocated)
 
                 let validateSE
                     (scriptedType: string)
@@ -905,55 +988,42 @@ module CommonValidation =
                         node,
                         allRefs |> Map.tryFind name |> Option.defaultValue [])
 
-                let stringReplace (seParams: (string * string) list) (key: string) =
-                    replaceScriptedParameters seParams key
+                let computeRawErrors =
+                    let cache =
+                        System.Collections.Concurrent.ConcurrentDictionary<Node, System.Collections.Concurrent.ConcurrentDictionary<(string * string) list, CWError list>>(HashIdentity.Reference)
 
-                let rec foldOverNode parameters stringReplacer (node: Node) =
-                    // eprintfn "fov %A" node.Key
-                    node.AllArray <- applyBracketConditionals parameters node.AllArray
-                    node.Key <- stringReplacer node.Key
+                    fun (logicalpath: string, node: Node, seParams: (string * string) list option) ->
+                        let byNode =
+                            cache.GetOrAdd(
+                                node,
+                                fun _ -> System.Collections.Concurrent.ConcurrentDictionary<_, _>()
+                            )
 
-                    node.Leaves
-                    |> Seq.iter (fun (l: Leaf) ->
-                        l.Key <- stringReplacer l.Key
+                        let seParamsList = seParams |> Option.defaultValue []
 
-                        l.Value
-                        |> (function
-                        | Value.String s ->
-                            l.Value <-
-                                String(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | Value.QString s ->
-                            l.Value <-
-                                QString(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | _ -> ()))
+                        byNode.GetOrAdd(
+                            seParamsList,
+                            fun _ ->
+                                let newNode = CWTools.Process.STLProcess.cloneNode node
+                                let rootNode = Node("root")
+                                rootNode.AllArray <- [| NodeC newNode |]
 
-                    node.LeafValues
-                    |> Seq.iter (fun (l: LeafValue) ->
-                        l.Value
-                        |> (function
-                        | Value.String s ->
-                            l.Value <-
-                                String(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | Value.QString s ->
-                            l.Value <-
-                                QString(
-                                    stringReplacer (s.GetString())
-                                    |> StringResource.stringManager.InternIdentifierToken
-                                )
-                        | _ -> ()))
+                                let seParamsList = seParams |> Option.defaultValue []
+                                let replacer = createScriptedParameterReplacer seParamsList
+                                foldOverScriptedNode seParamsList replacer newNode
 
-                    node.Nodes |> Seq.iter (foldOverNode parameters stringReplacer)
+                                let varValidation =
+                                    validateVariablesInExpandedNode logicalpath newNode node.Position globalVarNames globalVarValues
+                                let ruleRes = rv.ManualRuleValidate(logicalpath, rootNode)
 
-                let validateSESpecific
+                                match varValidation, ruleRes with
+                                | OK, OK -> []
+                                | OK, Invalid(_, innerErrs) -> innerErrs
+                                | Invalid(_, varInv), OK -> varInv
+                                | Invalid(_, varInv), Invalid(_, resInv) -> varInv @ resInv
+                        )
+
+                let memoizeValidation
                     (
                         name: string,
                         logicalpath: string,
@@ -961,64 +1031,46 @@ module CommonValidation =
                         callSite: range,
                         seParams: (string * string) list option
                     ) =
-                    let newNode = CWTools.Process.STLProcess.cloneNode node
-                    let rootNode = Node("root")
-                    rootNode.AllArray <- [| NodeC newNode |]
+                    match computeRawErrors (logicalpath, node, seParams) with
+                    | [] -> OK
+                    | errs ->
+                        let definitionHint =
+                            { code = "CW274D"
+                              severity = Severity.Information
+                              range = node.Position
+                              keyLength = name.Length
+                              message =
+                                sprintf "This scripted value %s results in an error when expanded at a call site" name
+                              data = None
+                              relatedErrors = Some [ { location = callSite; message = sprintf "Call site of %s" name } ] }
 
-                    let seParams = seParams |> Option.defaultValue []
-                    foldOverNode seParams (stringReplace seParams) newNode
+                        let relocated =
+                            errs
+                            |> List.map (fun e ->
+                                { e with
+                                    range = callSite
+                                    keyLength = name.Length
+                                    message =
+                                        sprintf "This call of scripted value %s results in an error: %s" name e.message
+                                    relatedErrors =
+                                        Some
+                                            [ { location = e.range
+                                                message = sprintf "Related source: definition of scripted value %s" name } ] })
 
-                    // Validate variables after parameter substitution
-                    let varValidation =
-                        validateVariablesInExpandedNode logicalpath newNode callSite globalVarNames globalVarValues
-                    //                    logInfo (sprintf "vsvp d %A %A" (CKPrinter.api.prettyPrintStatement newNode.ToRaw) (seParams))
-                    let ruleRes = rv.ManualRuleValidate(logicalpath, rootNode)
-                    // eprintfn "%A %A" logicalpath res
-                    let relocate (errs: CWError list) =
-                        errs
-                        |> List.map (fun e ->
-                            { e with
-                                range = callSite
-                                keyLength = name.Length
-                                message =
-                                    sprintf "This call of scripted value %s results in an error: %s" name e.message
-                                relatedErrors =
-                                    Some
-                                        [ { location = e.range
-                                            message = sprintf "Related source: definition of scripted value %s" name } ] })
+                        Invalid(System.Guid.NewGuid(), definitionHint :: relocated)
 
-                    let definitionHint =
-                        { code = "CW274D"
-                          severity = Severity.Information
-                          range = node.Position
-                          keyLength = name.Length
-                          message =
-                            sprintf "This scripted value %s results in an error when expanded at a call site" name
-                          data = None
-                          relatedErrors = Some [ { location = callSite; message = sprintf "Call site of %s" name } ] }
-
-                    let combined =
-                        match varValidation, ruleRes with
-                        | OK, OK -> OK
-                        | OK, Invalid(_, innerErrs) ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate innerErrs)
-                        | Invalid(_, varInv), OK ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate varInv)
-                        | Invalid(_, varInv), Invalid(_, resInv) ->
-                            Invalid(System.Guid.NewGuid(), definitionHint :: relocate (varInv @ resInv))
-
-                    combined
-                //                            | Invalid (_, inv) -> Invalid (System.Guid.NewGuid(), inv |> List.map (fun e -> { e with relatedErrors = Some message })))
-                let memoizeValidation =
-                    let keyFun = (fun (_, _, node: Node, callSite, seParams) -> (node.Position, callSite, seParams))
-                    let memFun = validateSESpecific
-                    memoize keyFun memFun
+                let expectedParamsCache =
+                    System.Collections.Concurrent.ConcurrentDictionary<Node, Set<string>>(HashIdentity.Reference)
 
                 let validateCallParams name (node: Node) callSite parameterNames parameterErrors =
                     let expectedParams =
-                        Compute.Jomini.getScriptValueParams node
-                        |> List.map normalizeParameterKey
-                        |> Set.ofList
+                        expectedParamsCache.GetOrAdd(
+                            node,
+                            fun n ->
+                                Compute.Jomini.getScriptValueParams n
+                                |> List.map normalizeParameterKey
+                                |> Set.ofList
+                        )
 
                     let unknownParameterErrors =
                         parameterNames

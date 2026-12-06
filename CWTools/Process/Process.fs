@@ -154,19 +154,78 @@ and [<Sealed>] ValueClause(keys: Value[], pos: range) =
         | _ -> false
 
     let mutable all: Child array = Array.empty
-    let mutable _leaves: Lazy<Leaf array> = lazy Array.empty
+    let mutable _leaves: Leaf array | null = null
+    let mutable _nodes: Node array | null = null
 
     let reset () =
-        _leaves <-
-            lazy
-                (all
-                 |> Array.choose (function
-                     | LeafC l -> Some l
-                     | _ -> None))
+        _leaves <- null
+        _nodes <- null
 
-    let leaves () = _leaves.Force()
+    let nodes () =
+        let cached = _nodes
 
-    do reset ()
+        if not (isNull cached) then
+            cached
+        else
+            let snapshot = all
+            let mutable count = 0
+
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with
+                | NodeC _ -> count <- count + 1
+                | _ -> ()
+
+            let result =
+                if count = 0 then
+                    Array.empty
+                else
+                    let arr = Array.zeroCreate<Node> count
+                    let mutable pos = 0
+
+                    for i = 0 to snapshot.Length - 1 do
+                        match snapshot.[i] with
+                        | NodeC n ->
+                            arr.[pos] <- n
+                            pos <- pos + 1
+                        | _ -> ()
+
+                    arr
+
+            _nodes <- result
+            result
+
+    let leaves () =
+        let cached = _leaves
+
+        if not (isNull cached) then
+            cached
+        else
+            let snapshot = all
+            let mutable count = 0
+
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with
+                | LeafC _ -> count <- count + 1
+                | _ -> ()
+
+            let result =
+                if count = 0 then
+                    Array.empty
+                else
+                    let arr = Array.zeroCreate<Leaf> count
+                    let mutable pos = 0
+
+                    for i = 0 to snapshot.Length - 1 do
+                        match snapshot.[i] with
+                        | LeafC l ->
+                            arr.[pos] <- l
+                            pos <- pos + 1
+                        | _ -> ()
+
+                    arr
+
+            _leaves <- result
+            result
 
     new() = ValueClause([||], range.Zero)
 
@@ -194,25 +253,13 @@ and [<Sealed>] ValueClause(keys: Value[], pos: range) =
             all <- (value |> List.toArray)
             reset ()
 
-    member this.Nodes =
-        seq {
-            for child in all do
-                match child with
-                | NodeC node -> yield node
-                | _ -> ()
-        }
+    member _.Nodes : seq<Node> = nodes ()
 
-    member this.Children = this.Nodes |> List.ofSeq
+    member _.Children = nodes () |> Array.toList
 
-    member this.Leaves =
-        seq {
-            for child in all do
-                match child with
-                | LeafC leaf -> yield leaf
-                | _ -> ()
-        }
+    member _.Leaves : seq<Leaf> = leaves ()
 
-    member this.Values = this.Leaves |> List.ofSeq
+    member _.Values = leaves () |> Array.toList
 
     member this.Comments =
         seq {
@@ -373,19 +420,78 @@ and [<Sealed>] Node(key: string, pos: range) =
         | _ -> false
 
     let mutable all: Child array = Array.empty
-    let mutable _leaves: Lazy<Leaf array> = lazy Array.empty
+    let mutable _leaves: Leaf array | null = null
+    let mutable _nodes: Node array | null = null
 
     let reset () =
-        _leaves <-
-            lazy
-                (all
-                 |> Array.choose (function
-                     | LeafC l -> Some l
-                     | _ -> None))
+        _leaves <- null
+        _nodes <- null
 
-    let leaves () = _leaves.Force()
+    let nodes () =
+        let cached = _nodes
 
-    do reset ()
+        if not (isNull cached) then
+            cached
+        else
+            let snapshot = all
+            let mutable count = 0
+
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with
+                | NodeC _ -> count <- count + 1
+                | _ -> ()
+
+            let result =
+                if count = 0 then
+                    Array.empty
+                else
+                    let arr = Array.zeroCreate<Node> count
+                    let mutable pos = 0
+
+                    for i = 0 to snapshot.Length - 1 do
+                        match snapshot.[i] with
+                        | NodeC n ->
+                            arr.[pos] <- n
+                            pos <- pos + 1
+                        | _ -> ()
+
+                    arr
+
+            _nodes <- result
+            result
+
+    let leaves () =
+        let cached = _leaves
+
+        if not (isNull cached) then
+            cached
+        else
+            let snapshot = all
+            let mutable count = 0
+
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with
+                | LeafC _ -> count <- count + 1
+                | _ -> ()
+
+            let result =
+                if count = 0 then
+                    Array.empty
+                else
+                    let arr = Array.zeroCreate<Leaf> count
+                    let mutable pos = 0
+
+                    for i = 0 to snapshot.Length - 1 do
+                        match snapshot.[i] with
+                        | LeafC l ->
+                            arr.[pos] <- l
+                            pos <- pos + 1
+                        | _ -> ()
+
+                    arr
+
+            _leaves <- result
+            result
 
     new(key: string) = Node(key, range.Zero)
 
@@ -444,25 +550,13 @@ and [<Sealed>] Node(key: string, pos: range) =
             all <- (value |> List.toArray)
             reset ()
 
-    member this.Nodes =
-        seq {
-            for child in all do
-                match child with
-                | NodeC node -> yield node
-                | _ -> ()
-        }
+    member _.Nodes : seq<Node> = nodes ()
 
-    member this.Children = this.Nodes |> List.ofSeq
+    member _.Children = nodes () |> Array.toList
 
-    member this.Leaves =
-        seq {
-            for child in all do
-                match child with
-                | LeafC leaf -> yield leaf
-                | _ -> ()
-        }
+    member _.Leaves : seq<Leaf> = leaves ()
 
-    member this.Values = this.Leaves |> List.ofSeq
+    member _.Values = leaves () |> Array.toList
 
     member this.Comments =
         seq {

@@ -77,21 +77,21 @@ module STLGameFunctions =
     /// keep the legacy Any fallback until context-sensitive propagation can
     /// distinguish their call paths.
     let savedEventTargetLinks (lookup: Lookup) =
-        lookup.savedEventTargets
-        |> Seq.filter (fun (name, _, _) ->
-            not (String.IsNullOrWhiteSpace name)
-            && not (name.Contains '$'))
-        |> Seq.groupBy (fun (name, _, _) -> name.ToLowerInvariant())
-        |> Seq.choose (fun (_, targets) ->
-            let targets = targets |> Seq.toArray
-            let scopes = targets |> Array.map (fun (_, _, scope) -> scope) |> Array.distinct
+        let byName = Dictionary<string, struct (string * Scope * bool)>(StringComparer.OrdinalIgnoreCase)
+        for name, _, scope in lookup.savedEventTargets do
+            if not (String.IsNullOrWhiteSpace name) && name.IndexOf('$') < 0 then
+                match byName.TryGetValue(name) with
+                | false, _ -> byName.[name] <- struct (name, scope, false)
+                | true, struct (firstName, firstScope, ambiguous) ->
+                    if not ambiguous && not (scope.Equals firstScope) then
+                        byName.[name] <- struct (firstName, firstScope, true)
 
-            match targets, scopes with
-            | [||], _ -> None
-            | _, [| scope |] when not (scope.Equals scopeManager.AnyScope) ->
-                let name, _, _ = targets[0]
-
-                Some(
+        let links = ResizeArray<Effect>()
+        let anyScope = scopeManager.AnyScope
+        for kv in byName do
+            let struct (name, scope, ambiguous) = kv.Value
+            if not ambiguous && not (scope.Equals anyScope) then
+                links.Add(
                     ScopedEffect(
                         "event_target:" + name,
                         scopeManager.AllScopes,
@@ -103,8 +103,7 @@ module STLGameFunctions =
                     )
                     :> Effect
                 )
-            | _ -> None)
-        |> List.ofSeq
+        List.ofSeq links
 
     let updateScriptedTriggers (game: GameObject) =
         let vanillaTriggers =
@@ -386,75 +385,153 @@ module STLGameFunctions =
     let updateTechnologies (game: GameObject) =
         game.Lookup.technologies <- getTechnologies (EntitySet(game.Resources.AllEntities()))
 
+    let internal computeEventFromChain
+        (resolveExpression: ScopeContext -> string -> Scope)
+        (context: ScopeContext)
+        (eventCall: Node)
+        : Scope list =
+        // Without an explicit scopes.from override, fired events inherit the
+        // firing event's ROOT as FROM, even when the call is inside an iterator.
+        let defaultChain = context.Root :: context.From
+        let setItem index value (chain: Scope list) =
+            let missing = index + 1 - chain.Length
+            let padded = if missing > 0 then chain @ List.replicate missing scopeManager.AnyScope else chain
+            padded |> List.mapi (fun itemIndex existing -> if itemIndex = index then value else existing)
+
+        eventCall.Nodes
+        |> Seq.tryFind (fun child ->
+            let k = child.Key.Trim().Trim('"')
+            let k = if k.StartsWith("hidden:", StringComparison.OrdinalIgnoreCase) then k.Substring(7) else k
+            String.Equals(k, "scopes", StringComparison.OrdinalIgnoreCase))
+        |> Option.map (fun scopes ->
+            [ 0, "from"; 1, "fromfrom"; 2, "fromfromfrom"; 3, "fromfromfromfrom" ]
+            |> List.fold (fun chain (index, key) ->
+                let raw = scopes.TagText key
+                let expression = if isNull raw then "" else raw.Trim().Trim('"')
+                if String.IsNullOrWhiteSpace expression then chain
+                else setItem index (resolveExpression context expression) chain) defaultChain
+            |> Seq.truncate 4
+            |> Seq.toList)
+        |> Option.defaultValue defaultChain
+
     /// Carrier is a planet-or-ship union. A contract supported by either
     /// possible host is valid for the synthetic Carrier scope.
-    let internal normalizeCarrierScopeSet planetScope shipScope carrierScope (scopes: Scope list) =
-        let withoutCarrier = scopes |> List.filter (fun scope -> not (scope.Equals carrierScope))
-        let supports scope = withoutCarrier |> List.exists (fun candidate -> candidate.Equals scope)
+    let mutable private cachedCarrierScopeCount = -1
+    let mutable private cachedCarrierTriple : (Scope * Scope * Scope) option = None
 
-        if supports planetScope || supports shipScope then
-            withoutCarrier @ [ carrierScope ]
+    let private getCarrierTriple () =
+        match cachedCarrierTriple with
+        | Some(p, s, c) as hit
+            when cachedCarrierScopeCount > 0
+                 && String.Equals(scopeManager.GetName p, "Planet", StringComparison.OrdinalIgnoreCase)
+                 && String.Equals(scopeManager.GetName s, "Ship", StringComparison.OrdinalIgnoreCase)
+                 && String.Equals(scopeManager.GetName c, "Carrier", StringComparison.OrdinalIgnoreCase) ->
+            hit
+        | _ ->
+            let current = scopeManager.AllScopes
+            let count = current.Length
+            if count = cachedCarrierScopeCount && cachedCarrierTriple.IsNone then
+                None
+            else
+                let tryScopeByName name =
+                    current
+                    |> List.tryFind (fun scope ->
+                        String.Equals(scopeManager.GetName scope, name, StringComparison.OrdinalIgnoreCase))
+
+                let res =
+                    match tryScopeByName "Planet", tryScopeByName "Ship", tryScopeByName "Carrier" with
+                    | Some p, Some s, Some c -> Some(p, s, c)
+                    | _ -> None
+                cachedCarrierTriple <- res
+                cachedCarrierScopeCount <- count
+                res
+
+    let internal normalizeCarrierScopeSet planetScope shipScope carrierScope (scopes: Scope list) =
+        let mutable carrierCount = 0
+        let mutable hasHost = false
+        let mutable lastIsCarrier = false
+        for s in scopes do
+            if s.Equals carrierScope then
+                carrierCount <- carrierCount + 1
+                lastIsCarrier <- true
+            else
+                lastIsCarrier <- false
+                if s.Equals planetScope || s.Equals shipScope then
+                    hasHost <- true
+
+        if (not hasHost && carrierCount = 0) || (hasHost && carrierCount = 1 && lastIsCarrier) then
+            scopes
         else
-            withoutCarrier
+            let withoutCarrier =
+                if carrierCount > 0 then scopes |> List.filter (fun scope -> not (scope.Equals carrierScope))
+                else scopes
+            if hasHost then
+                withoutCarrier @ [ carrierScope ]
+            else
+                withoutCarrier
+
+    let private normalizeCarrierEffectWithTriple (triple: (Scope * Scope * Scope) option) (effect: Effect) =
+        match triple with
+        | None -> effect
+        | Some(planetScope, shipScope, carrierScope) ->
+            let scopes = normalizeCarrierScopeSet planetScope shipScope carrierScope effect.Scopes
+            if obj.ReferenceEquals(scopes, effect.Scopes) then
+                effect
+            else
+                match effect with
+                | :? ScopedEffect as scoped ->
+                    ScopedEffect(
+                        scoped.Name,
+                        scopes,
+                        scoped.Target,
+                        scoped.Type,
+                        scoped.Desc,
+                        scoped.Usage,
+                        scoped.IsScopeChange,
+                        scoped.IgnoreChildren,
+                        scoped.ScopeOnlyNotEffect,
+                        scoped.IsValueScope,
+                        scoped.IsWildCard,
+                        scoped.RefHint
+                    )
+                    :> Effect
+                | :? DocEffect as documented ->
+                    DocEffect(
+                        documented.Name,
+                        scopes,
+                        documented.Target,
+                        documented.Type,
+                        documented.Desc,
+                        documented.Usage,
+                        documented.RefHint
+                    )
+                    :> Effect
+                | :? ScriptedEffect as scripted ->
+                    ScriptedEffect(
+                        scripted.Name,
+                        scopes,
+                        scripted.Type,
+                        scripted.Comments,
+                        scripted.GlobalEventTargets,
+                        scripted.SavedEventTargets,
+                        scripted.UsedEventTargets,
+                        scripted.FiredOnActions
+                    )
+                    :> Effect
+                | basic -> Effect(basic.Name, scopes, basic.Type, basic.RefHint)
 
     let private normalizeCarrierScopes (scopes: Scope list) =
-        let tryScopeByName name =
-            scopeManager.AllScopes
-            |> List.tryFind (fun scope ->
-                String.Equals(scopeManager.GetName scope, name, StringComparison.OrdinalIgnoreCase))
-
-        match tryScopeByName "Planet", tryScopeByName "Ship", tryScopeByName "Carrier" with
-        | Some planetScope, Some shipScope, Some carrierScope ->
+        match getCarrierTriple () with
+        | Some(planetScope, shipScope, carrierScope) ->
             normalizeCarrierScopeSet planetScope shipScope carrierScope scopes
-        | _ -> scopes
-
-    let private normalizeCarrierEffect (effect: Effect) =
-        let scopes = normalizeCarrierScopes effect.Scopes
-
-        match effect with
-        | :? ScopedEffect as scoped ->
-            ScopedEffect(
-                scoped.Name,
-                scopes,
-                scoped.Target,
-                scoped.Type,
-                scoped.Desc,
-                scoped.Usage,
-                scoped.IsScopeChange,
-                scoped.IgnoreChildren,
-                scoped.ScopeOnlyNotEffect,
-                scoped.IsValueScope,
-                scoped.IsWildCard,
-                scoped.RefHint
-            )
-            :> Effect
-        | :? DocEffect as documented ->
-            DocEffect(
-                documented.Name,
-                scopes,
-                documented.Target,
-                documented.Type,
-                documented.Desc,
-                documented.Usage,
-                documented.RefHint
-            )
-            :> Effect
-        | :? ScriptedEffect as scripted ->
-            ScriptedEffect(
-                scripted.Name,
-                scopes,
-                scripted.Type,
-                scripted.Comments,
-                scripted.GlobalEventTargets,
-                scripted.SavedEventTargets,
-                scripted.UsedEventTargets,
-                scripted.FiredOnActions
-            )
-            :> Effect
-        | basic -> Effect(basic.Name, scopes, basic.Type, basic.RefHint)
+        | None -> scopes
 
     let private setCarrierAwareCoreLinks (lookup: Lookup) links =
-        lookup.allCoreLinks <- links |> List.map normalizeCarrierEffect
+        let triple = getCarrierTriple ()
+        lookup.allCoreLinks <-
+            match triple with
+            | None -> links
+            | Some _ -> links |> List.map (normalizeCarrierEffectWithTriple triple)
 
     let addTriggerDocsScopes (lookup: Lookup) (rules: RootRule array) =
         let scriptedOptions (scripted: string) (effect: ScriptedEffect) =
@@ -953,6 +1030,43 @@ module STLGameFunctions =
 
         member _.IsBuildingOnCurrentThread = buildingOwner.Value.IsSome
 
+        member _.TryGetExactFast(baseKey: 'Key) =
+            if Volatile.Read(&isShutdown) then
+                raise (ObjectDisposedException(nameof CarrierSnapshotBuildGate))
+
+            let currentGen = Volatile.Read(&generation)
+
+            match Volatile.Read(&lastCompleted) with
+            | Some(completedKey, result) when completedKey = struct (baseKey, currentGen) ->
+                if Volatile.Read(&generation) = currentGen && not (Volatile.Read(&isShutdown)) then
+                    Some result
+                else
+                    None
+            | _ -> None
+
+        member _.TryGetFast(baseKey: 'Key) : struct ('Result * bool) voption =
+            if Volatile.Read(&isShutdown) then
+                raise (ObjectDisposedException(nameof CarrierSnapshotBuildGate))
+
+            let currentGen = Volatile.Read(&generation)
+            let key = struct (baseKey, currentGen)
+
+            match Volatile.Read(&lastCompleted) with
+            | Some(completedKey, result) when completedKey = key ->
+                if Volatile.Read(&generation) = currentGen && not (Volatile.Read(&isShutdown)) then
+                    ValueSome(struct (result, true))
+                else
+                    ValueNone
+            | Some(_, fallback) ->
+                match Volatile.Read(&activeBuild) with
+                | Some active when active.key = key ->
+                    if Volatile.Read(&generation) = currentGen && not (Volatile.Read(&isShutdown)) then
+                        ValueSome(struct (fallback, false))
+                    else
+                        ValueNone
+                | _ -> ValueNone
+            | None -> ValueNone
+
         member _.Request(baseKey: 'Key) =
             let mutable cancellation: CancellationTokenSource option = None
             let mutable replacedPending: CarrierSnapshotPendingBuild<'Key> option = None
@@ -1090,11 +1204,21 @@ module STLGameFunctions =
             |> List.tryFind (fun scope ->
                 String.Equals(scopeManager.GetName scope, name, StringComparison.OrdinalIgnoreCase))
 
-        let planetScope () = scopeByName "Planet"
-        let shipScope () = scopeByName "Ship"
-        let carrierScope () = scopeByName "Carrier"
-        let colonyScope () = scopeByName "Colony"
-        let countryScope () = scopeByName "Country"
+        let cachedScopeByName name =
+            let mutable cached: Scope option = None
+            fun () ->
+                match cached with
+                | Some _ as found -> found
+                | None ->
+                    let found = scopeByName name
+                    if found.IsSome then cached <- found
+                    found
+
+        let planetScope = cachedScopeByName "Planet"
+        let shipScope = cachedScopeByName "Ship"
+        let carrierScope = cachedScopeByName "Carrier"
+        let colonyScope = cachedScopeByName "Colony"
+        let countryScope = cachedScopeByName "Country"
 
         let scopeName (scope: Scope) = scopeManager.GetName scope
 
@@ -1129,8 +1253,23 @@ module STLGameFunctions =
             { setCurrent current context with Root = root }
 
         let normalizeKey (key: string) =
-            let key = key.Trim().Trim('"').ToLowerInvariant()
-            if key.StartsWith("hidden:") then key.Substring(7) else key
+            let len = key.Length
+            if len = 0 then
+                key
+            else
+                let mutable clean =
+                    not (Char.IsWhiteSpace key.[0])
+                    && not (Char.IsWhiteSpace key.[len - 1])
+                    && key.[0] <> '"'
+                    && key.[len - 1] <> '"'
+                let mutable i = 0
+                while clean && i < len do
+                    let c = key.[i]
+                    if (c >= 'A' && c <= 'Z') || c >= '\u0080' then
+                        clean <- false
+                    i <- i + 1
+                let norm = if clean then key else key.Trim().Trim('"').ToLowerInvariant()
+                if norm.StartsWith("hidden:", StringComparison.Ordinal) then norm.Substring(7) else norm
 
         let cleanValue (value: string) =
             if isNull value then "" else value.Trim().Trim('"')
@@ -1203,12 +1342,22 @@ module STLGameFunctions =
                 |> chooseScope
                 |> Option.defaultValue scopeManager.AnyScope)
 
-        let rec allNodes (node: Node) =
-            seq {
-                yield node
-                for child in node.Nodes do
-                    yield! allNodes child
-            }
+        let allNodes (node: Node) =
+            let result = ResizeArray<Node>()
+            let stack = Stack<Node>()
+            stack.Push(node)
+
+            while stack.Count > 0 do
+                let current = stack.Pop()
+                result.Add(current)
+                let children = current.AllArray
+
+                for i = children.Length - 1 downto 0 do
+                    match children.[i] with
+                    | NodeC child -> stack.Push(child)
+                    | _ -> ()
+
+            result :> seq<Node>
 
         let tryPathTo (target: Node) (root: Node) =
             let rec loop path (node: Node) =
@@ -1359,21 +1508,7 @@ module STLGameFunctions =
             padded |> List.mapi (fun itemIndex existing -> if itemIndex = index then value else existing)
 
         let eventFromChain (context: ScopeContext) (eventCall: Node) =
-            // Without an explicit scopes.from override, fired events inherit the
-            // firing event's ROOT as FROM, even when the call is inside an iterator.
-            let defaultChain = context.Root :: context.From
-
-            eventCall.Nodes
-            |> Seq.tryFind (fun child -> normalizeKey child.Key = "scopes")
-            |> Option.map (fun scopes ->
-                [ 0, "from"; 1, "fromfrom"; 2, "fromfromfrom"; 3, "fromfromfromfrom" ]
-                |> List.fold (fun chain (index, key) ->
-                    let expression = scopes.TagText key |> cleanValue
-                    if String.IsNullOrWhiteSpace expression then chain
-                    else setChainItem index (resolveExpression context expression) chain) defaultChain
-                |> Seq.truncate 4
-                |> Seq.toList)
-            |> Option.defaultValue defaultChain
+            computeEventFromChain resolveExpression context eventCall
 
         let rec conditionHostMask negated (node: Node) =
             let key = normalizeKey node.Key
@@ -1434,6 +1569,25 @@ module STLGameFunctions =
                   "on_start"
                   "on_fail"
                   "on_cancel" ]
+
+        let callbackKeySet =
+            HashSet<string>(callbackKeys, StringComparer.OrdinalIgnoreCase)
+
+        let isPotentiallyRelevantResolveKey (rawKey: string) =
+            if String.IsNullOrEmpty rawKey then
+                false
+            else
+                let span = rawKey.AsSpan().Trim().Trim('"')
+                let span =
+                    if span.StartsWith("hidden:".AsSpan(), StringComparison.OrdinalIgnoreCase) then
+                        span.Slice(7)
+                    else
+                        span
+
+                span.EndsWith("_event".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                || span.StartsWith("event_target:".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                || span.Equals("target".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                || callbackKeySet.GetAlternateLookup<ReadOnlySpan<char>>().Contains(span)
 
         let hasLogicalPathSegment (segment: string) (entity: Entity) =
             let logicalPath = entity.logicalpath.Replace('\\', '/').TrimStart('/')
@@ -1597,7 +1751,7 @@ module STLGameFunctions =
                 if isEventPath entity then
                     for root in entity.entity.Nodes do
                         let eventId = root.TagText "id" |> cleanValue
-                        if not (String.IsNullOrWhiteSpace eventId) && (normalizeKey root.Key).EndsWith("_event") then
+                        if not (String.IsNullOrWhiteSpace eventId) && (normalizeKey root.Key).EndsWith("_event", StringComparison.Ordinal) then
                             eventDefinitions[eventId] <- struct (entity, root)
                             if normalizeKey root.Key = "carrier_event" then carrierEventIds.Add eventId |> ignore
 
@@ -1675,7 +1829,7 @@ module STLGameFunctions =
                 for root in entity.entity.Nodes do
                     let rootEventId = root.TagText "id" |> cleanValue
                     let callerEventId =
-                        if (normalizeKey root.Key).EndsWith("_event") && eventDefinitions.ContainsKey rootEventId then
+                        if (normalizeKey root.Key).EndsWith("_event", StringComparison.Ordinal) && eventDefinitions.ContainsKey rootEventId then
                             Some rootEventId
                         else
                             None
@@ -1684,7 +1838,7 @@ module STLGameFunctions =
                         if normalizeKey root.Key = "carrier_event" && carrierEventIds.Contains rootEventId then Some rootEventId else None
 
                     for node in cachedAllNodes root do
-                        if (normalizeKey node.Key).EndsWith("_event") && not (node.Position.Equals root.Position) then
+                        if (normalizeKey node.Key).EndsWith("_event", StringComparison.Ordinal) && not (node.Position.Equals root.Position) then
                             let targetId = node.TagText "id" |> cleanValue
                             if eventDefinitions.ContainsKey targetId then
                                 let staticContext =
@@ -1776,6 +1930,13 @@ module STLGameFunctions =
                                         seeds <- addMask targetId (if mask = 0 then AnyCarrierHost else mask) seeds
                                         evidence <- addEvidence targetId $"on_action %s{root.Key} (%s{scopeName listContext.CurrentScope})" evidence
 
+            let eventDepsLower =
+                [| for caller, target, eventCall, staticContext in eventDependencies ->
+                    struct (caller.ToLowerInvariant(), target, target.ToLowerInvariant(), eventCall, staticContext) |]
+            let carrierDepsLower =
+                [| for caller, target, _, _ in carrierDependencies ->
+                    struct (caller, caller.ToLowerInvariant(), target, target.ToLowerInvariant()) |]
+
             let mutable eventHosts = seeds
             let mutable changed = true
             let mutable iterations = 0
@@ -1784,42 +1945,42 @@ module STLGameFunctions =
                 changed <- false
                 iterations <- iterations + 1
 
-                for caller, target, eventCall, staticContext in eventDependencies do
-                    let callerChains =
-                        eventFromChains
-                        |> Map.tryFind (caller.ToLowerInvariant())
-                        |> Option.defaultValue Set.empty
+                for struct (callerKey, target, targetKey, eventCall, staticContext) in eventDepsLower do
+                    match eventFromChains |> Map.tryFind callerKey with
+                    | None -> ()
+                    | Some callerChains when callerChains.IsEmpty -> ()
+                    | Some callerChains ->
+                        let callerMask = eventHosts |> Map.tryFind callerKey |> Option.defaultValue 0
+                        let callerHostOpt = hostScope callerMask
+                        for chain in callerChains do
+                            let callerContext =
+                                let withFrom =
+                                    { staticContext with
+                                        From = chain
+                                        FromDepth = 0
+                                        FromDepthStack = [] }
+                                match callerHostOpt with
+                                | Some callerScope -> setCarrierHost callerScope withFrom
+                                | None -> withFrom
 
-                    for chain in callerChains do
-                        let callerContext =
-                            let withFrom =
-                                { staticContext with
-                                    From = chain
-                                    FromDepth = 0
-                                    FromDepthStack = [] }
-                            let callerMask = eventHosts |> Map.tryFind (caller.ToLowerInvariant()) |> Option.defaultValue 0
-                            match hostScope callerMask with
-                            | Some callerScope -> setCarrierHost callerScope withFrom
-                            | None -> withFrom
+                            let beforeCount =
+                                match eventFromChains |> Map.tryFind targetKey with
+                                | Some s -> s.Count
+                                | None -> 0
 
-                        let beforeChains =
-                            eventFromChains
-                            |> Map.tryFind (target.ToLowerInvariant())
-                            |> Option.defaultValue Set.empty
+                            eventFromChains <- addFromChain target (eventFromChain callerContext eventCall) eventFromChains
 
-                        eventFromChains <- addFromChain target (eventFromChain callerContext eventCall) eventFromChains
+                            let afterCount =
+                                match eventFromChains |> Map.tryFind targetKey with
+                                | Some s -> s.Count
+                                | None -> 0
 
-                        let afterChains =
-                            eventFromChains
-                            |> Map.tryFind (target.ToLowerInvariant())
-                            |> Option.defaultValue Set.empty
+                            if afterCount <> beforeCount then changed <- true
 
-                        if afterChains <> beforeChains then changed <- true
-
-                for caller, target, _, _ in carrierDependencies do
-                    let callerMask = eventHosts |> Map.tryFind (caller.ToLowerInvariant()) |> Option.defaultValue 0
+                for struct (caller, callerKey, target, targetKey) in carrierDepsLower do
+                    let callerMask = eventHosts |> Map.tryFind callerKey |> Option.defaultValue 0
                     if callerMask <> 0 then
-                        let before = eventHosts |> Map.tryFind (target.ToLowerInvariant()) |> Option.defaultValue 0
+                        let before = eventHosts |> Map.tryFind targetKey |> Option.defaultValue 0
                         let after = before ||| callerMask
                         if after <> before then
                             eventHosts <- addMask target callerMask eventHosts
@@ -1878,70 +2039,109 @@ module STLGameFunctions =
                         // file's range; their call-site scope is handled by the
                         // normal expansion pass.
                         if rangeContainsRange root.Position node.Position then
-                            let pathContext = contextInsideNodeFromRoot rootContext root node
-                            let isExpandedNode = expandedNodeOwners.ContainsKey node
+                            let mutable cachedPathContext : ScopeContext voption = ValueNone
+                            let mutable cachedIsExpanded = -1
                             for leaf in node.Leaves do
-                                let key = normalizeKey leaf.Key
-                                if key = "save_event_target_as" || key = "save_global_event_target_as" then
-                                    let targetName = cleanValue leaf.ValueText
-                                    let canonicalSavedScope =
-                                        savedTargetScopesByName
-                                        |> Map.tryFind (targetName.ToLowerInvariant())
-                                        |> Option.map (fun saves ->
-                                            saves
-                                            |> Seq.choose (fun (_, position, scope) ->
-                                                if position.Equals leaf.Position then Some scope else None)
-                                            |> Set.ofSeq)
-                                        |> Option.filter (fun scopes -> not scopes.IsEmpty)
-                                        |> Option.bind chooseScope
-                                        |> Option.filter (fun scope ->
-                                            not (scope.Equals scopeManager.AnyScope)
-                                            && not (scope.Equals scopeManager.InvalidScope))
+                                if leaf.Key.Length >= 20 then
+                                    let key = normalizeKey leaf.Key
+                                    if key = "save_event_target_as" || key = "save_global_event_target_as" then
+                                        let pathContext =
+                                            match cachedPathContext with
+                                            | ValueSome c -> c
+                                            | ValueNone ->
+                                                let c = contextInsideNodeFromRoot rootContext root node
+                                                cachedPathContext <- ValueSome c
+                                                c
+                                        let isExpandedNode =
+                                            if cachedIsExpanded < 0 then
+                                                let v = expandedNodeOwners.ContainsKey node
+                                                cachedIsExpanded <- if v then 1 else 0
+                                                v
+                                            else
+                                                cachedIsExpanded = 1
+                                        let targetName = cleanValue leaf.ValueText
+                                        let canonicalSavedScope =
+                                            savedTargetScopesByName
+                                            |> Map.tryFind (targetName.ToLowerInvariant())
+                                            |> Option.map (fun saves ->
+                                                saves
+                                                |> Seq.choose (fun (_, position, scope) ->
+                                                    if position.Equals leaf.Position then Some scope else None)
+                                                |> Set.ofSeq)
+                                            |> Option.filter (fun scopes -> not scopes.IsEmpty)
+                                            |> Option.bind chooseScope
+                                            |> Option.filter (fun scope ->
+                                                not (scope.Equals scopeManager.AnyScope)
+                                                && not (scope.Equals scopeManager.InvalidScope))
 
-                                    let pathNodeContext =
-                                        if
-                                            pathContext.CurrentScope.Equals scopeManager.AnyScope
-                                            || pathContext.CurrentScope.Equals scopeManager.InvalidScope
-                                        then
-                                            None
-                                        else
-                                            Some pathContext
+                                        let pathNodeContext =
+                                            if
+                                                pathContext.CurrentScope.Equals scopeManager.AnyScope
+                                                || pathContext.CurrentScope.Equals scopeManager.InvalidScope
+                                            then
+                                                None
+                                            else
+                                                Some pathContext
 
-                                    let nodeContext =
-                                        match canonicalSavedScope with
-                                        | Some scope -> Some(setCurrent scope pathContext)
-                                        | None when isExpandedNode ->
-                                            // The template range may occur in several
-                                            // expansions inside the same caller file.
-                                            // A positional InfoService lookup can then
-                                            // select a different event root and report
-                                            // its Country scope. The concrete expanded
-                                            // root/path is unambiguous here.
-                                            pathNodeContext
-                                        | None ->
-                                            tryStaticContextAt entity leaf.Position
-                                            |> Option.filter (fun context ->
-                                                not (context.CurrentScope.Equals scopeManager.AnyScope)
-                                                && not (context.CurrentScope.Equals scopeManager.InvalidScope))
-                                            |> Option.orElseWith (fun () -> pathNodeContext)
+                                        let nodeContext =
+                                            match canonicalSavedScope with
+                                            | Some scope -> Some(setCurrent scope pathContext)
+                                            | None when isExpandedNode ->
+                                                // The template range may occur in several
+                                                // expansions inside the same caller file.
+                                                // A positional InfoService lookup can then
+                                                // select a different event root and report
+                                                // its Country scope. The concrete expanded
+                                                // root/path is unambiguous here.
+                                                pathNodeContext
+                                            | None ->
+                                                tryStaticContextAt entity leaf.Position
+                                                |> Option.filter (fun context ->
+                                                    not (context.CurrentScope.Equals scopeManager.AnyScope)
+                                                    && not (context.CurrentScope.Equals scopeManager.InvalidScope))
+                                                |> Option.orElseWith (fun () -> pathNodeContext)
 
-                                    match nodeContext with
-                                    | Some nodeContext when key = "save_global_event_target_as" ->
-                                        globalSavedTargetScopes <-
-                                            addScope targetName nodeContext.CurrentScope globalSavedTargetScopes
-                                    | Some nodeContext ->
-                                        directEventSavedTargetScopes <-
-                                            addEventTargetScope
-                                                eventId
-                                                targetName
-                                                nodeContext.CurrentScope
-                                                directEventSavedTargetScopes
-                                    | None -> ()
+                                        match nodeContext with
+                                        | Some nodeContext when key = "save_global_event_target_as" ->
+                                            globalSavedTargetScopes <-
+                                                addScope targetName nodeContext.CurrentScope globalSavedTargetScopes
+                                        | Some nodeContext ->
+                                            directEventSavedTargetScopes <-
+                                                addEventTargetScope
+                                                    eventId
+                                                    targetName
+                                                    nodeContext.CurrentScope
+                                                    directEventSavedTargetScopes
+                                        | None -> ()
 
             // Ordinary event targets are inherited only by events reached from
             // the saving event. A directly saved name in the callee shadows the
             // inherited binding, while multiple callers are merged conservatively.
-            let mutable eventSavedTargetScopes = directEventSavedTargetScopes
+            let directKeysByEvent =
+                let d = Dictionary<string, HashSet<string>>(directEventSavedTargetScopes.Count, StringComparer.Ordinal)
+                for kv in directEventSavedTargetScopes do
+                    let hs = HashSet<string>(StringComparer.Ordinal)
+                    for tkv in kv.Value do hs.Add(tkv.Key) |> ignore
+                    d.[kv.Key] <- hs
+                d
+
+            let mutableTargets =
+                let d = Dictionary<string, Dictionary<string, HashSet<Scope>>>(directEventSavedTargetScopes.Count, StringComparer.Ordinal)
+                for kv in directEventSavedTargetScopes do
+                    let inner = Dictionary<string, HashSet<Scope>>(kv.Value.Count, StringComparer.Ordinal)
+                    for tkv in kv.Value do
+                        inner.[tkv.Key] <- HashSet<Scope>(tkv.Value)
+                    d.[kv.Key] <- inner
+                d
+
+            let distinctEventEdges =
+                let seen = HashSet<struct (string * string)>()
+                let arr = ResizeArray<struct (string * string)>()
+                for struct (callerKey, _, targetKey, _, _) in eventDepsLower do
+                    let pair = struct (callerKey, targetKey)
+                    if seen.Add pair then arr.Add pair
+                arr.ToArray()
+
             let mutable targetScopesChanged = true
             let mutable targetScopeIterations = 0
 
@@ -1950,35 +2150,37 @@ module STLGameFunctions =
                 targetScopesChanged <- false
                 targetScopeIterations <- targetScopeIterations + 1
 
-                for caller, target, _, _ in eventDependencies do
-                    let callerTargets =
-                        eventSavedTargetScopes
-                        |> Map.tryFind (caller.ToLowerInvariant())
-                        |> Option.defaultValue Map.empty
+                for struct (callerKey, targetKey) in distinctEventEdges do
+                    match mutableTargets.TryGetValue(callerKey) with
+                    | false, _ -> ()
+                    | true, callerTargets when callerTargets.Count = 0 -> ()
+                    | true, callerTargets ->
+                        let hasDirect, directSet = directKeysByEvent.TryGetValue(targetKey)
+                        let mutable targetDict = Unchecked.defaultof<Dictionary<string, HashSet<Scope>>>
+                        let mutable hasTargetDict = mutableTargets.TryGetValue(targetKey, &targetDict)
+                        for tkv in callerTargets do
+                            let targetName = tkv.Key
+                            if not (hasDirect && directSet.Contains targetName) then
+                                if not hasTargetDict then
+                                    targetDict <- Dictionary<string, HashSet<Scope>>(StringComparer.Ordinal)
+                                    mutableTargets.[targetKey] <- targetDict
+                                    hasTargetDict <- true
+                                let mutable destSet = Unchecked.defaultof<HashSet<Scope>>
+                                if not (targetDict.TryGetValue(targetName, &destSet)) then
+                                    destSet <- HashSet<Scope>()
+                                    targetDict.[targetName] <- destSet
+                                for sc in tkv.Value do
+                                    if destSet.Add sc then
+                                        targetScopesChanged <- true
 
-                    let targetKey = target.ToLowerInvariant()
-                    let directTargetNames =
-                        directEventSavedTargetScopes
-                        |> Map.tryFind targetKey
-                        |> Option.defaultValue Map.empty
-
-                    let before =
-                        eventSavedTargetScopes
-                        |> Map.tryFind targetKey
-                        |> Option.defaultValue Map.empty
-
-                    let after =
-                        callerTargets
-                        |> Map.fold (fun targetScopes targetName scopes ->
-                            if directTargetNames.ContainsKey targetName then
-                                targetScopes
-                            else
-                                scopes
-                                |> Set.fold (fun state scope -> addScope targetName scope state) targetScopes) before
-
-                    if after <> before then
-                        eventSavedTargetScopes <- eventSavedTargetScopes |> Map.add targetKey after
-                        targetScopesChanged <- true
+            let eventSavedTargetScopes =
+                mutableTargets
+                |> Seq.map (fun kv ->
+                    kv.Key,
+                    kv.Value
+                    |> Seq.map (fun tkv -> tkv.Key, Set.ofSeq tkv.Value)
+                    |> Map.ofSeq)
+                |> Map.ofSeq
 
             checkCancellation ()
 
@@ -2044,6 +2246,14 @@ module STLGameFunctions =
                   carrierEpoch = carrierEpoch }
 
             let rec request () =
+                match snapshotGate.TryGetFast carrierEpoch with
+                | ValueSome(struct (snapshot, true)) ->
+                    Interlocked.Increment(&snapshotHitCount) |> ignore
+                    result snapshot true
+                | ValueSome(struct (fallback, false)) ->
+                    Interlocked.Increment(&snapshotMissCount) |> ignore
+                    result fallback false
+                | ValueNone ->
                 let access = snapshotGate.Request carrierEpoch
                 let struct (_, generation) = access.key
 
@@ -2096,6 +2306,10 @@ module STLGameFunctions =
         member _.Resolve(node: IClause, context: ScopeContext) =
             match node with
             | :? Node as node ->
+                if not (isPotentiallyRelevantResolveKey node.Key)
+                   && not (isScope "Carrier" context.CurrentScope) then
+                    None
+                else
                 let resolveWithSnapshot snapshot =
                     let mutable resolved = context
                     let mutable changed = false
@@ -2103,7 +2317,7 @@ module STLGameFunctions =
                     match tryEntityAndRoot snapshot node with
                     | Some(entity, root) ->
                         let rootKey = normalizeKey root.Key
-                        if rootKey.EndsWith("_event") && node.Position.Equals root.Position then
+                        if rootKey.EndsWith("_event", StringComparison.Ordinal) && node.Position.Equals root.Position then
                             let eventId = root.TagText "id" |> cleanValue
                             if rootKey = "carrier_event" then
                                 let mask = snapshot.eventHosts |> Map.tryFind (eventId.ToLowerInvariant()) |> Option.defaultValue AnyCarrierHost
@@ -2125,12 +2339,12 @@ module STLGameFunctions =
 
                         let normalizedNodeKey = normalizeKey node.Key
                         let eventTargetSuffix =
-                            if normalizedNodeKey.StartsWith("event_target:") then
+                            if normalizedNodeKey.StartsWith("event_target:", StringComparison.Ordinal) then
                                 Some(normalizedNodeKey.Substring("event_target:".Length))
                             else
                                 None
 
-                        if rootKey.EndsWith("_event") && eventTargetSuffix.IsSome then
+                        if rootKey.EndsWith("_event", StringComparison.Ordinal) && eventTargetSuffix.IsSome then
                             let eventId = root.TagText "id" |> cleanValue
                             let targetPath =
                                 eventTargetSuffix.Value.Split('.', StringSplitOptions.RemoveEmptyEntries)

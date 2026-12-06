@@ -142,6 +142,29 @@ let _ = assert (endColumnMask = mask64 endColumnShift endColumnBitCount)
 let _ = assert (isSyntheticMask = mask64 isSyntheticShift isSyntheticBitCount)
 #endif
 
+[<AbstractClass; Sealed>]
+type private FileIndexThreadCache() =
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private lastTable: obj
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private lastFile: string
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private lastIndex: int
+
+    static member TryGet(table: obj, file: string, idx: byref<int>) =
+        if obj.ReferenceEquals(FileIndexThreadCache.lastTable, table)
+           && (obj.ReferenceEquals(FileIndexThreadCache.lastFile, file)
+               || String.Equals(FileIndexThreadCache.lastFile, file, StringComparison.Ordinal)) then
+            idx <- FileIndexThreadCache.lastIndex
+            true
+        else
+            false
+
+    static member Set(table: obj, file: string, idx: int) =
+        FileIndexThreadCache.lastTable <- table
+        FileIndexThreadCache.lastFile <- file
+        FileIndexThreadCache.lastIndex <- idx
+
 // This is just a standard unique-index table
 type FileIndexTable() =
     // Reads used to race with Dictionary/ResizeArray growth while the write path
@@ -160,34 +183,42 @@ type FileIndexTable() =
         rwLock <- new System.Threading.ReaderWriterLockSlim()
 
     member t.FileToIndex f =
-        rwLock.EnterReadLock()
-
-        let mutable found = false
-        let mutable res = 0
-
-        try
-            found <- fileToIndexTable.TryGetValue(f, &res)
-        finally
-            rwLock.ExitReadLock()
-
-        if found then
-            res
+        let mutable cachedIdx = 0
+        if FileIndexThreadCache.TryGet(t, f, &cachedIdx) then
+            cachedIdx
         else
-            rwLock.EnterWriteLock()
+            rwLock.EnterReadLock()
+
+            let mutable found = false
+            let mutable res = 0
 
             try
-                let mutable res = 0 in
-                let ok = fileToIndexTable.TryGetValue(f, &res) in
+                found <- fileToIndexTable.TryGetValue(f, &res)
+            finally
+                rwLock.ExitReadLock()
 
-                if ok then
+            let idx =
+                if found then
                     res
                 else
-                    let n = indexToFileTable.Count in
-                    indexToFileTable.Add(f)
-                    fileToIndexTable.[f] <- n
-                    n
-            finally
-                rwLock.ExitWriteLock()
+                    rwLock.EnterWriteLock()
+
+                    try
+                        let mutable res = 0 in
+                        let ok = fileToIndexTable.TryGetValue(f, &res) in
+
+                        if ok then
+                            res
+                        else
+                            let n = indexToFileTable.Count in
+                            indexToFileTable.Add(f)
+                            fileToIndexTable.[f] <- n
+                            n
+                    finally
+                        rwLock.ExitWriteLock()
+
+            FileIndexThreadCache.Set(t, f, idx)
+            idx
 
     member t.IndexToFile n =
         rwLock.EnterReadLock()

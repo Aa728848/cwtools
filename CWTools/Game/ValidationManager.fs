@@ -96,6 +96,27 @@ module ScriptedParamsSnapshot =
             |> Option.map (fun node -> (se.id, se.range.FileName), node))
         |> Map.ofArray
 
+    let private buildGlobalVarValues (entitiesByFile: Map<string, Entity>) (fileLocalVariables: Map<string, Map<string, string>>) =
+        entitiesByFile
+        |> Map.toSeq
+        |> Seq.map snd
+        |> Seq.filter isScriptedVariablesPath
+        |> Seq.sortWith (fun left right ->
+            let logical =
+                ScriptedVariableContribution.comparePathForPlatform
+                    (OperatingSystem.IsWindows())
+                    left.logicalpath
+                    right.logicalpath
+            if logical <> 0 then logical
+            else ScriptedVariableContribution.comparePathForPlatform (OperatingSystem.IsWindows()) left.filepath right.filepath)
+        |> Seq.collect (fun e ->
+            fileLocalVariables
+            |> Map.tryFind e.filepath
+            |> Option.defaultValue Map.empty
+            |> Map.toSeq)
+        |> Seq.distinctBy fst
+        |> Map.ofSeq
+
     let build (res: IResourceAPI<'T>) (lu: Lookup) : ScriptedParamsSnapshot =
         let allEntities =
             res.AllEntities()
@@ -104,12 +125,7 @@ module ScriptedParamsSnapshot =
             |> Seq.toList
         let entitiesByFile = allEntities |> List.map (fun e -> e.filepath, e) |> Map.ofList
         let fileLocalVariables = entitiesByFile |> Map.map (fun _ e -> variablesInEntity e)
-        let globalVarValues =
-            allEntities
-            |> Seq.filter isScriptedVariablesPath
-            |> Seq.collect (variablesInEntity >> Map.toSeq)
-            |> Seq.distinctBy fst
-            |> Map.ofSeq
+        let globalVarValues = buildGlobalVarValues entitiesByFile fileLocalVariables
         let scriptedEffectNodes = definitionNodes lu "scripted_effect" entitiesByFile
         let scriptedTriggerNodes = definitionNodes lu "scripted_trigger" entitiesByFile
         let scriptValueNodes = definitionNodes lu "script_value" entitiesByFile
@@ -168,21 +184,21 @@ module ScriptedParamsSnapshot =
 
             updated, updatedByFile
 
+        let wasGlobalVarsFile =
+            snap.entitiesByFile
+            |> Map.tryFind filepath
+            |> Option.exists isScriptedVariablesPath
+
         match res.GetEntityByFilePath filepath with
         | Some struct (e, _) when e.overwrite <> Overwrite.Overwritten ->
             let entitiesByFile = snap.entitiesByFile |> Map.add filepath e
             let entityForFile = Some e
             let localVariables = variablesInEntity e
+            let fileLocalVariables = snap.fileLocalVariables |> Map.add filepath localVariables
 
             let globalVarValues =
-                if isScriptedVariablesPath e then
-                    let oldVars =
-                        snap.fileLocalVariables |> Map.tryFind filepath |> Option.defaultValue Map.empty
-
-                    let withoutOldOpen =
-                        oldVars |> Map.fold (fun acc k _ -> Map.remove k acc) snap.globalVarValues
-
-                    localVariables |> Map.fold (fun acc k v -> Map.add k v acc) withoutOldOpen
+                if wasGlobalVarsFile || isScriptedVariablesPath e then
+                    buildGlobalVarValues entitiesByFile fileLocalVariables
                 else
                     snap.globalVarValues
 
@@ -196,7 +212,7 @@ module ScriptedParamsSnapshot =
                 upsertNodesForFile "script_value" snap.scriptValueNodes snap.scriptValueNodesByFile entityForFile
 
             { entitiesByFile = entitiesByFile
-              fileLocalVariables = snap.fileLocalVariables |> Map.add filepath localVariables
+              fileLocalVariables = fileLocalVariables
               globalVarValues = globalVarValues
               scriptedEffectNodes = scriptedEffectNodes
               scriptedTriggerNodes = scriptedTriggerNodes
@@ -206,6 +222,13 @@ module ScriptedParamsSnapshot =
               scriptValueNodesByFile = scriptValueNodesByFile }
         | _ ->
             let entitiesByFile = snap.entitiesByFile |> Map.remove filepath
+            let fileLocalVariables = snap.fileLocalVariables |> Map.remove filepath
+
+            let globalVarValues =
+                if wasGlobalVarsFile then
+                    buildGlobalVarValues entitiesByFile fileLocalVariables
+                else
+                    snap.globalVarValues
 
             let scriptedEffectNodes, scriptedEffectNodesByFile =
                 removeNodesForFile snap.scriptedEffectNodes snap.scriptedEffectNodesByFile
@@ -217,8 +240,8 @@ module ScriptedParamsSnapshot =
                 removeNodesForFile snap.scriptValueNodes snap.scriptValueNodesByFile
 
             { entitiesByFile = entitiesByFile
-              fileLocalVariables = snap.fileLocalVariables |> Map.remove filepath
-              globalVarValues = snap.globalVarValues
+              fileLocalVariables = fileLocalVariables
+              globalVarValues = globalVarValues
               scriptedEffectNodes = scriptedEffectNodes
               scriptedTriggerNodes = scriptedTriggerNodes
               scriptValueNodes = scriptValueNodes
@@ -298,12 +321,16 @@ type ErrorCache() =
     /// 清理不存在文件的缓存条目，防止内存泄漏
     member this.Cleanup(existingFiles: Set<string>) =
         lock monitor (fun () ->
-            // 清理 sourceToErrorsForTargets 中不存在的文件
+            // 清理 sourceToErrorsForTargets 中不存在的文件，并同步移除其写入 targetToErrors 的残留错误
+            let impactedTargets = HashSet<string>()
             let sourceFiles = sourceToErrorsForTargets.Keys |> Seq.toList
             for sourceFile in sourceFiles do
                 if not (existingFiles.Contains sourceFile) then
                     match sourceToErrorsForTargets.TryRemove sourceFile with
-                    | true, _ -> ()
+                    | true, oldTargets ->
+                        for pair in oldTargets do
+                            if existingFiles.Contains pair.Key then
+                                impactedTargets.Add pair.Key |> ignore
                     | _ -> ()
             
             // 清理 targetToErrors 中不存在的文件
@@ -313,6 +340,20 @@ type ErrorCache() =
                     match targetToErrors.TryRemove targetFile with
                     | true, _ -> ()
                     | _ -> ()
+
+            // 对受已删 sourceFile 影响的存活 targetFile，按剩余 sourceToErrorsForTargets 精确重建集合
+            for targetFile in impactedTargets do
+                let rebuilt = HashSet<CWError>()
+                for srcPair in sourceToErrorsForTargets do
+                    match srcPair.Value.TryGetValue targetFile with
+                    | true, errs ->
+                        for e in errs do
+                            rebuilt.Add e |> ignore
+                    | false, _ -> ()
+                if rebuilt.Count = 0 then
+                    targetToErrors.TryRemove targetFile |> ignore
+                else
+                    targetToErrors.[targetFile] <- rebuilt
             
             // 清理 selfErrors 中不存在的文件
             let selfErrorFiles = selfErrors.Keys |> Seq.toList
@@ -324,8 +365,13 @@ type ErrorCache() =
         )
 
     member this.AddErrorsGeneratedByFile(fromEntity: Entity, errorsForFiles: CWError seq) =
+        let errorsForFiles = errorsForFiles |> Seq.toList
+        if errorsForFiles.IsEmpty
+           && not (sourceToErrorsForTargets.ContainsKey fromEntity.filepath)
+           && not (selfErrors.ContainsKey fromEntity.filepath) then
+            HashSet<string>()
+        else
         lock monitor (fun () ->
-            let errorsForFiles = errorsForFiles |> Seq.toList
             let wrappedInlineErrors =
                 errorsForFiles
                 |> List.filter (fun error -> error.code = "CW274")
@@ -388,16 +434,18 @@ type ErrorCache() =
     member this.GetErrorsForEntity(entity: Entity) = this.GetErrorsForFile entity.filepath
 
     member this.GetErrorsForFile(filepath: string) =
-        match targetToErrors.TryGetValue(filepath), selfErrors.TryGetValue(filepath) with
-        | (true, errors1), (true, errors2) -> Some(Seq.append errors1 errors2 |> Seq.toList)
-        | (false, _), (true, errors)
-        | (true, errors), (false, _) -> Some(Seq.toList errors)
-        | _ -> None
+        lock monitor (fun () ->
+            match targetToErrors.TryGetValue(filepath), selfErrors.TryGetValue(filepath) with
+            | (true, errors1), (true, errors2) -> Some(Seq.append errors1 errors2 |> Seq.toList)
+            | (false, _), (true, errors)
+            | (true, errors), (false, _) -> Some(Seq.toList errors)
+            | _ -> None)
 
     member this.GetNonSelfErrorsForFile(entity: Entity) =
-        match targetToErrors.TryGetValue(entity.filepath) with
-        | true, cwErrors -> Some(Seq.toList cwErrors)
-        | _ -> None
+        lock monitor (fun () ->
+            match targetToErrors.TryGetValue(entity.filepath) with
+            | true, cwErrors -> Some(Seq.toList cwErrors)
+            | _ -> None)
 
 type ValidationManager<'T when 'T :> ComputedData>
     (
@@ -830,8 +878,23 @@ type ValidationManager<'T when 'T :> ComputedData>
                             | _ -> OK
 
             let directErrors =
-                entities
-                <&!&> ruleValidate                |> function
+                let entityArr = entities |> Array.ofList
+
+                if entityArr.Length <= 1 then
+                    entities <&!&> ruleValidate
+                else
+                    let perEntity = Array.create entityArr.Length OK
+                    System.Threading.Tasks.Parallel.For(
+                        0,
+                        entityArr.Length,
+                        fun i ->
+                            if not (ruleCancellation.IsCancellationRequested || validationCancelled ()) then
+                                perEntity.[i] <- ruleValidate entityArr.[i]
+                    )
+                    |> ignore
+
+                    perEntity <&!&> id
+                |> function
                     | Invalid(_, es) -> es
                     | _ -> []
 

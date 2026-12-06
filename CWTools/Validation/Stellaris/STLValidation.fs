@@ -97,7 +97,7 @@ module STLValidation =
                         (fun f -> f, f.Value.ToString())
                         >> (fun (l, v) ->
                             // Handle @[ or @\[ expression ] syntax
-                            if isArithmeticExpr v && v.EndsWith("]") then
+                            if isArithmeticExpr v && v.EndsWith(']') then
                                 // Extract expression content - skip @[ or @\[
                                 let prefixLen = if v.StartsWith(@"@\[") then 3 else 2
                                 let exprContent = v.Substring(prefixLen, v.Length - prefixLen - 1).Trim()
@@ -310,36 +310,98 @@ module STLValidation =
                         |> Map.toList
                         |> List.map snd
 
-                    let inlineRefsByFile =
-                        allEntities
-                        |> List.map (fun e -> e.filepath, collectInlineScriptRefs e.rawEntity)
-                        |> Map.ofList
+                    let exactCallers = System.Collections.Generic.Dictionary<string, ResizeArray<Entity>>(StringComparer.OrdinalIgnoreCase)
+                    let suffixCallers = System.Collections.Generic.Dictionary<string, ResizeArray<Entity>>(StringComparer.OrdinalIgnoreCase)
+                    let patternCallers = ResizeArray<Entity * System.Text.RegularExpressions.Regex>()
+                    let addTo (dict: System.Collections.Generic.Dictionary<string, ResizeArray<Entity>>) (key: string) (e: Entity) =
+                        let mutable bucket = Unchecked.defaultof<_>
+                        if not (dict.TryGetValue(key, &bucket)) then
+                            bucket <- ResizeArray<Entity>()
+                            dict.[key] <- bucket
+                        if bucket.Count = 0 || not (obj.ReferenceEquals(bucket.[bucket.Count - 1], e)) then
+                            bucket.Add(e)
+
+                    for e in allEntities do
+                        let refs = collectInlineScriptRefs e.rawEntity
+                        for rawRef in refs do
+                            let norm = normalizeInlineScriptRef rawRef
+                            if norm.IndexOf('$') >= 0 then
+                                let rx =
+                                    System.Text.RegularExpressions.Regex(
+                                        inlineScriptPatternToRegex norm,
+                                        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+                                    )
+                                patternCallers.Add(e, rx)
+                            else
+                                addTo exactCallers norm e
+                                let mutable slash = norm.IndexOf('/')
+                                while slash >= 0 && slash + 1 < norm.Length do
+                                    addTo suffixCallers (norm.Substring(slash + 1)) e
+                                    slash <- norm.IndexOf('/', slash + 1)
+
+                    let ownVarsCache = System.Collections.Generic.Dictionary<string, string list>(StringComparer.Ordinal)
+                    let getOwnVars (caller: Entity) =
+                        let mutable vars = Unchecked.defaultof<_>
+                        if not (ownVarsCache.TryGetValue(caller.filepath, &vars)) then
+                            vars <- getDefinedVariables caller.rawEntity
+                            ownVarsCache.[caller.filepath] <- vars
+                        vars
+
+                    let findCallers (target: string) =
+                        let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+                        let result = ResizeArray<Entity>()
+                        let inline add (e: Entity) =
+                            if seen.Add(e.filepath) then result.Add(e)
+
+                        // Exact match (`target == ref`) and `ref.EndsWith("/" + target)`.
+                        let mutable bucket = Unchecked.defaultof<_>
+                        if exactCallers.TryGetValue(target, &bucket) then
+                            for i = 0 to bucket.Count - 1 do add bucket.[i]
+                        if suffixCallers.TryGetValue(target, &bucket) then
+                            for i = 0 to bucket.Count - 1 do add bucket.[i]
+                        // `target.EndsWith("/" + ref)` — only match against full refs.
+                        let mutable slash = target.IndexOf('/')
+                        while slash >= 0 && slash + 1 < target.Length do
+                            let suffix = target.Substring(slash + 1)
+                            if exactCallers.TryGetValue(suffix, &bucket) then
+                                for i = 0 to bucket.Count - 1 do add bucket.[i]
+                            slash <- target.IndexOf('/', slash + 1)
+                        for i = 0 to patternCallers.Count - 1 do
+                            let e, rx = patternCallers.[i]
+                            if not (seen.Contains e.filepath) && rx.IsMatch(target) then
+                                add e
+                        result
+
+                    let groupsMemo = System.Collections.Generic.Dictionary<string, string list list>(StringComparer.OrdinalIgnoreCase)
 
                     let rec callerVariableGroups (targetScript: string) (visited: Set<string>) =
                         let target = normalizeInlineScriptRef targetScript
 
                         if visited.Contains target then
                             []
+                        elif visited.IsEmpty && groupsMemo.ContainsKey target then
+                            groupsMemo.[target]
                         else
-                            let visited = visited.Add target
+                            let nextVisited = visited.Add target
+                            let callers = findCallers target
+                            let acc = ResizeArray<string list>()
 
-                            allEntities
-                            |> List.filter (fun e ->
-                                inlineRefsByFile
-                                |> Map.tryFind e.filepath
-                                |> Option.defaultValue []
-                                |> List.exists (scriptRefMatches target))
-                            |> List.collect (fun caller ->
-                                let ownVariables = getDefinedVariables caller.rawEntity
+                            for i = 0 to callers.Count - 1 do
+                                let caller = callers.[i]
+                                let ownVariables = getOwnVars caller
 
                                 match tryGetInlineScriptName caller.logicalpath with
                                 | Some callerScript ->
-                                    match callerVariableGroups callerScript visited with
-                                    | [] -> [ ownVariables ]
+                                    match callerVariableGroups callerScript nextVisited with
+                                    | [] -> acc.Add(ownVariables)
                                     | parentGroups ->
-                                        parentGroups
-                                        |> List.map (fun parentVariables -> (ownVariables @ parentVariables) |> List.distinct)
-                                | None -> [ ownVariables ])
+                                        for parentVariables in parentGroups do
+                                            acc.Add((ownVariables @ parentVariables) |> List.distinct)
+                                | None -> acc.Add(ownVariables)
+
+                            let result = List.ofSeq acc
+                            if visited.IsEmpty then groupsMemo.[target] <- result
+                            result
 
                     inlineScriptsToValidate
                     |> List.map (fun scriptName ->
@@ -1648,7 +1710,7 @@ module STLValidation =
                 let rec walk (node: Node) =
                     let selfError =
                         let k = node.Key.ToLowerInvariant()
-                        if unsafeScopeTargets.Contains k && not (node.Key.EndsWith("?")) then
+                        if unsafeScopeTargets.Contains k && not (node.Key.EndsWith('?')) then
                             [ invManual (ErrorCodes.UnsafeScopeSwitchInHotContext node.Key context) node.Position node.Key None ]
                         else
                             []

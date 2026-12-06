@@ -220,14 +220,14 @@ let refreshConfigBeforeFirstTypesHook (lookup: Lookup) (resources: IResourceAPI<
              then
                  Some(
                      Choice1Of2(
-                         l.Force().ScriptedEffectParams
+                         (if l.IsValueCreated then l.Value.ScriptedEffectParams else None)
                          |> Option.defaultWith (fun () -> Compute.EU4.getScriptedEffectParamsEntity e)
                      )
                  )
              elif e.logicalpath.StartsWith("common/script_values", System.StringComparison.OrdinalIgnoreCase) then
                  Some(
                      Choice2Of2(
-                         l.Force().ScriptValueParams
+                         (if l.IsValueCreated then l.Value.ScriptValueParams else None)
                          |> Option.defaultWith (fun () -> Compute.Jomini.getScriptValueParamsEntity e)
                      )
                  )

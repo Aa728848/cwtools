@@ -281,91 +281,151 @@ type InfoService
         | LeafValueC leafvalue -> fLeafValue acc leafvalue rule
         | CommentC comment -> fComment acc comment rule
 
-    let rec infoService fNode fChild fLeaf fLeafValue fValueClause fComment ignore acc child rule : 'r =
-        let recurse = infoService fNode fChild fLeaf fLeafValue fValueClause fComment ignore
+    let infoService fNode fChild fLeaf fLeafValue fValueClause fComment ignore acc child rule : 'r =
+        let rec loop acc child rule =
+            match child with
+            | NodeC node ->
+                let mutable finalAcc = fNode acc node rule
+                for struct (c, r) in fChild (node :> IClause) rule do
+                    finalAcc <- loop finalAcc c r
+                finalAcc
+            | ValueClauseC valueClause ->
+                let mutable finalAcc = fValueClause acc valueClause rule
+                for struct (c, r) in fChild (valueClause :> IClause) rule do
+                    finalAcc <- loop finalAcc c r
+                finalAcc
+            | LeafC leaf -> fLeaf acc leaf rule
+            | LeafValueC leafvalue -> fLeafValue acc leafvalue rule
+            | CommentC comment -> fComment acc comment rule
+        loop acc child rule
 
-        match child with
-        | NodeC node ->
-            let finalAcc = fNode acc node rule
-
-            fChild (node :> IClause) rule
-            |> Seq.fold (fun a struct (c, r) -> recurse a c r) finalAcc
-        | ValueClauseC valueClause ->
-            let finalAcc = fValueClause acc valueClause rule
-
-            fChild (valueClause :> IClause) rule
-            |> Seq.fold (fun a struct (c, r) -> recurse a c r) finalAcc
-        | LeafC leaf -> fLeaf acc leaf rule
-        | LeafValueC leafvalue -> fLeafValue acc leafvalue rule
-        | CommentC comment -> fComment acc comment rule
+    let infoServiceIter
+        fNode
+        (forEachChild: IClause -> NewRule -> (Child -> NewRule -> unit) -> unit)
+        fLeaf
+        fLeafValue
+        fValueClause
+        fComment
+        _ignore
+        acc
+        child
+        rule
+        : 'r =
+        let rec loop acc child rule =
+            match child with
+            | NodeC node ->
+                let mutable finalAcc = fNode acc node rule
+                forEachChild (node :> IClause) rule (fun c r -> finalAcc <- loop finalAcc c r)
+                finalAcc
+            | ValueClauseC valueClause ->
+                let mutable finalAcc = fValueClause acc valueClause rule
+                forEachChild (valueClause :> IClause) rule (fun c r -> finalAcc <- loop finalAcc c r)
+                finalAcc
+            | LeafC leaf -> fLeaf acc leaf rule
+            | LeafValueC leafvalue -> fLeafValue acc leafvalue rule
+            | CommentC comment -> fComment acc comment rule
+        loop acc child rule
 
     /// Don't share context between siblings
-    let rec depthInfoService fNode fChild fLeaf fLeafValue fValueClause fComment (ctx: 'c) (acc: 'r) child rule : 'r =
-        let recurse = depthInfoService fNode fChild fLeaf fLeafValue fValueClause fComment
+    let depthInfoService fNode fChild fLeaf fLeafValue fValueClause fComment (ctx: 'c) (acc: 'r) child rule : 'r =
+        let rec loop (ctx: 'c) (acc: 'r) child rule =
+            match child with
+            | NodeC node ->
+                let newCtx, startAcc = fNode ctx acc node rule
+                let mutable finalAcc = startAcc
+                for struct (c, r) in fChild (node :> IClause) rule do
+                    finalAcc <- loop newCtx finalAcc c r
+                finalAcc
+            | ValueClauseC valueClause ->
+                let newCtx, startAcc = fValueClause ctx acc valueClause rule
+                let mutable finalAcc = startAcc
+                for struct (c, r) in fChild (valueClause :> IClause) rule do
+                    finalAcc <- loop newCtx finalAcc c r
+                finalAcc
+            | LeafC leaf -> fLeaf ctx acc leaf rule
+            | LeafValueC leafvalue -> fLeafValue ctx acc leafvalue rule
+            | CommentC comment -> fComment ctx acc comment rule
+        loop ctx acc child rule
 
-        match child with
-        | NodeC node ->
-            let newCtx, finalAcc = fNode ctx acc node rule
+    let depthInfoServiceIter
+        fNode
+        (forEachChild: IClause -> NewRule -> (Child -> NewRule -> unit) -> unit)
+        fLeaf
+        fLeafValue
+        fValueClause
+        fComment
+        (ctx: 'c)
+        (acc: 'r)
+        child
+        rule
+        : 'r =
+        let rec loop (ctx: 'c) (acc: 'r) child rule =
+            match child with
+            | NodeC node ->
+                let newCtx, startAcc = fNode ctx acc node rule
+                let mutable finalAcc = startAcc
+                forEachChild (node :> IClause) rule (fun c r -> finalAcc <- loop newCtx finalAcc c r)
+                finalAcc
+            | ValueClauseC valueClause ->
+                let newCtx, startAcc = fValueClause ctx acc valueClause rule
+                let mutable finalAcc = startAcc
+                forEachChild (valueClause :> IClause) rule (fun c r -> finalAcc <- loop newCtx finalAcc c r)
+                finalAcc
+            | LeafC leaf -> fLeaf ctx acc leaf rule
+            | LeafValueC leafvalue -> fLeafValue ctx acc leafvalue rule
+            | CommentC comment -> fComment ctx acc comment rule
+        loop ctx acc child rule
 
-            fChild (node :> IClause) rule
-            |> Seq.fold (fun a struct (c, r) -> recurse newCtx a c r) finalAcc
-        | ValueClauseC valueClause ->
-            let newCtx, finalAcc = fValueClause ctx acc valueClause rule
+    let applyNodeOptionsScope (ctx: RuleContext) (node: Node) (options: Options) =
+        match options.pushScope with
+        | Some ps ->
+            { ctx with
+                RuleContext.scopes = ctx.scopes.PushScopeReset ps }
+        | None ->
+            match options.replaceScopes with
+            | Some rs ->
+                let newctx =
+                    match rs.this, rs.froms with
+                    | Some this, Some froms ->
+                        { ctx with
+                            scopes =
+                                { ctx.scopes with
+                                    Scopes = this :: ctx.scopes.PopScope
+                                    From = froms
+                                    FromDepth = FromPath.FixedSlots
+                                    FromDepthStack = [] } }
+                    | Some this, None ->
+                        { ctx with
+                            scopes =
+                                { ctx.scopes with
+                                    Scopes = this :: ctx.scopes.PopScope } }
+                    | None, Some froms ->
+                        { ctx with
+                            scopes =
+                                { ctx.scopes with
+                                    From = froms
+                                    FromDepth = FromPath.FixedSlots
+                                    FromDepthStack = [] } }
+                    | None, None -> ctx
 
-            fChild (valueClause :> IClause) rule
-            |> Seq.fold (fun a struct (c, r) -> recurse newCtx a c r) finalAcc
-        | LeafC leaf -> fLeaf ctx acc leaf rule
-        | LeafValueC leafvalue -> fLeafValue ctx acc leafvalue rule
-        | CommentC comment -> fComment ctx acc comment rule
+                match rs.root with
+                | Some root ->
+                    { newctx with
+                        scopes = { newctx.scopes with Root = root } }
+                | None -> newctx
+            | None ->
+                if
+                    node.Key.StartsWith("event_target:", System.StringComparison.OrdinalIgnoreCase)
+                    || node.Key.StartsWith("parameter:", System.StringComparison.OrdinalIgnoreCase)
+                then
+                    { ctx with
+                        scopes = ctx.scopes.PushScopeReset anyScope }
+                else
+                    ctx
 
     let fNodeContextAugmenter fNode = //: 'a -> Node -> _ -> (RuleContext<Scope> * 'a) =
         let x ctx acc (node: Node) ((field, options): NewRule) =
-            let newCtx =
-                match options.pushScope with
-                | Some ps ->
-                    { ctx with
-                        RuleContext.scopes = ctx.scopes.PushScopeReset ps }
-                | None ->
-                    match options.replaceScopes with
-                    | Some rs ->
-                        let newctx =
-                            match rs.this, rs.froms with
-                            | Some this, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | Some this, None ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope } }
-                            | None, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | None, None -> ctx
-
-                        match rs.root with
-                        | Some root ->
-                            { newctx with
-                                scopes = { newctx.scopes with Root = root } }
-                        | None -> newctx
-                    | None ->
-                        if
-                            node.Key.StartsWith("event_target:", System.StringComparison.OrdinalIgnoreCase)
-                            || node.Key.StartsWith("parameter:", System.StringComparison.OrdinalIgnoreCase)
-                        then
-                            { ctx with
-                                scopes = ctx.scopes.PushScopeReset anyScope }
-                        else
-                            ctx
+            let newCtx = applyNodeOptionsScope ctx node options
 
             let newCtx =
                 match field with
@@ -411,61 +471,217 @@ type InfoService
           processLocalisation = processLocalisation
           validateLocalisation = validateLocalisation }
 
+    let posRulesCache =
+        System.Collections.Concurrent.ConcurrentDictionary<
+            NewRule array,
+            Dictionary<StringToken, (int * NewField * NewRule array * Options) array>
+            * (int * NewField * NewRule array * Options) array
+            * Dictionary<StringToken, (int * NewField * NewField * Options) array>
+            * (int * NewField * NewField * Options) array>(HashIdentity.Reference)
+
+    let pureAliasPosRulesCache =
+        System.Collections.Concurrent.ConcurrentDictionary<
+            string,
+            Dictionary<StringToken, (int * NewField * NewRule array * Options) array>
+            * (int * NewField * NewRule array * Options) array
+            * Dictionary<StringToken, (int * NewField * NewField * Options) array>
+            * (int * NewField * NewField * Options) array>(StringComparer.Ordinal)
+
+    let tryPureAliasKey (rs: NewRule array) =
+        if rs.Length = 0 then
+            None
+        else
+            let mutable ok = true
+            let mutable i = 0
+            let names = ResizeArray<string>(rs.Length)
+            while ok && i < rs.Length do
+                match fst rs.[i] with
+                | LeafRule(AliasField a, _)
+                | NodeRule(AliasField a, _) -> names.Add(a)
+                | _ -> ok <- false
+                i <- i + 1
+            if ok then Some(String.concat "\u0000" names) else None
+
+    let getIndexedPosRules (rules: NewRule array) =
+        posRulesCache.GetOrAdd(
+            rules,
+            fun rs ->
+                let build () =
+                    let nodeSpec = Dictionary<StringToken, ResizeArray<int * NewField * NewRule array * Options>>()
+                    let nodeGen = ResizeArray<int * NewField * NewRule array * Options>()
+                    let leafSpec = Dictionary<StringToken, ResizeArray<int * NewField * NewField * Options>>()
+                    let leafGen = ResizeArray<int * NewField * NewField * Options>()
+                    let mutable order = 0
+
+                    let inline addRule (r, o) =
+                        match r with
+                        | NodeRule(SpecificField(SpecificValue v) as l, children) ->
+                            let mutable bucket = Unchecked.defaultof<_>
+                            if not (nodeSpec.TryGetValue(v.lower, &bucket)) then
+                                bucket <- ResizeArray<_>(1)
+                                nodeSpec.[v.lower] <- bucket
+                            bucket.Add(order, l, children, o)
+                            order <- order + 1
+                        | NodeRule(l, children) ->
+                            nodeGen.Add(order, l, children, o)
+                            order <- order + 1
+                        | LeafRule(SpecificField(SpecificValue v) as l, rhs) ->
+                            let mutable bucket = Unchecked.defaultof<_>
+                            if not (leafSpec.TryGetValue(v.lower, &bucket)) then
+                                bucket <- ResizeArray<_>(1)
+                                leafSpec.[v.lower] <- bucket
+                            bucket.Add(order, l, rhs, o)
+                            order <- order + 1
+                        | LeafRule(l, rhs) ->
+                            leafGen.Add(order, l, rhs, o)
+                            order <- order + 1
+                        | _ -> ()
+
+                    let inline addExpanded (r, o) =
+                        match r with
+                        | LeafRule(AliasField a, _)
+                        | NodeRule(AliasField a, _) ->
+                            match rootRules.Aliases.TryFind a with
+                            | Some aliasRules ->
+                                for j = 0 to aliasRules.Length - 1 do
+                                    addRule aliasRules.[j]
+                            | None -> ()
+                        | _ -> addRule (r, o)
+
+                    for i = 0 to rs.Length - 1 do
+                        match rs.[i] with
+                        | SubtypeRule(_, _, cfs), _ ->
+                            for j = 0 to cfs.Length - 1 do
+                                addExpanded cfs.[j]
+                        | entry -> addExpanded entry
+
+                    let freezeDict (src: Dictionary<StringToken, ResizeArray<'V>>) =
+                        let dst = Dictionary<StringToken, 'V array>(src.Count)
+                        for kv in src do
+                            dst.[kv.Key] <- kv.Value.ToArray()
+                        dst
+
+                    freezeDict nodeSpec, nodeGen.ToArray(), freezeDict leafSpec, leafGen.ToArray()
+
+                match tryPureAliasKey rs with
+                | Some key -> pureAliasPosRulesCache.GetOrAdd(key, fun _ -> build ())
+                | None -> build ()
+        )
+
     let foldWithPos fLeaf fLeafValue fComment fNode fValueClause acc (pos: pos) (node: Node) (logicalpath: string) =
         let fChild (ctx, _) (node: IClause) ((field, options): NewRule) =
-            let rules =
-                match field with
-                | NodeRule(_, rs) -> rs
-                | _ -> [||]
-
-            let subtypedrules =
-                rules
-                |> Array.collect (fun (r, o) ->
-                    r
-                    |> (function
-                    | SubtypeRule(_, _, cfs) -> cfs
-                    | x -> [| (r, o) |]))
-
-            let expandedrules =
-                subtypedrules
-                |> Array.collect (function
-                    | LeafRule(AliasField a, _), _ -> (rootRules.Aliases.TryFind a |> Option.defaultValue [||])
-                    | NodeRule(AliasField a, _), _ -> (rootRules.Aliases.TryFind a |> Option.defaultValue [||])
-                    | x -> [| x |])
-
             let childMatch =
                 node.Nodes |> Seq.tryFind (fun c -> rangeContainsPos c.Position pos)
 
             let leafMatch =
-                node.Leaves |> Seq.tryFind (fun l -> rangeContainsPos l.Position pos)
+                match childMatch with
+                | Some _ -> None
+                | None -> node.Leaves |> Seq.tryFind (fun l -> rangeContainsPos l.Position pos)
 
             let leafValueMatch =
-                node.LeafValues |> Seq.tryFind (fun lv -> rangeContainsPos lv.Position pos)
+                match childMatch, leafMatch with
+                | None, None -> node.LeafValues |> Seq.tryFind (fun lv -> rangeContainsPos lv.Position pos)
+                | _ -> None
 
             match childMatch, leafMatch, leafValueMatch with
-            | Some c, _, _ ->
-                match
-                    expandedrules
-                    |> Array.tryPick (function
-                        | NodeRule(l, rs), o when FieldValidators.checkLeftField p Severity.Error ctx l c.KeyId ->
-                            Some(l, rs, o)
-                        | _ -> None)
-                with
-                | None ->
-                    Some(NodeC c, (field, options))
-                | Some(l, rs, o) -> Some(NodeC c, ((NodeRule(l, rs)), o))
-            | _, Some leaf, _ ->
-                match
-                    expandedrules
-                    |> Array.tryPick (function
-                        | LeafRule(l, r), o when FieldValidators.checkLeftField p Severity.Error ctx l leaf.KeyId ->
-                            Some(l, r, o)
-                        | _ -> None)
-                with
-                | None -> Some(LeafC leaf, (field, options))
-                | Some(l, rs, o) -> Some(LeafC leaf, ((LeafRule(l, rs)), o))
-            | _, _, Some lv -> Some(LeafValueC lv, (field, options))
             | None, None, None -> None
+            | _, _, Some lv -> Some(LeafValueC lv, (field, options))
+            | Some c, _, _ ->
+                let rules =
+                    match field with
+                    | NodeRule(_, rs) -> rs
+                    | _ -> [||]
+
+                if rules.Length = 0 then
+                    Some(NodeC c, (field, options))
+                else
+                    let nodeSpec, nodeGen, _, _ = getIndexedPosRules rules
+                    let mutable bestOrder = Int32.MaxValue
+                    let mutable bestFound = false
+                    let mutable bestL = Unchecked.defaultof<NewField>
+                    let mutable bestRs = Unchecked.defaultof<NewRule array>
+                    let mutable bestO = Unchecked.defaultof<Options>
+                    let mutable specArr = Unchecked.defaultof<_>
+
+                    if nodeSpec.TryGetValue(c.KeyId.lower, &specArr) then
+                        let mutable i = 0
+                        while not bestFound && i < specArr.Length do
+                            let ord, l, rs, o = specArr.[i]
+                            if FieldValidators.checkLeftField p Severity.Error ctx l c.KeyId then
+                                bestOrder <- ord
+                                bestL <- l
+                                bestRs <- rs
+                                bestO <- o
+                                bestFound <- true
+                            i <- i + 1
+
+                    let mutable j = 0
+                    while j < nodeGen.Length do
+                        let ord, l, rs, o = nodeGen.[j]
+                        if ord >= bestOrder then
+                            j <- nodeGen.Length
+                        elif FieldValidators.checkLeftField p Severity.Error ctx l c.KeyId then
+                            bestOrder <- ord
+                            bestL <- l
+                            bestRs <- rs
+                            bestO <- o
+                            bestFound <- true
+                            j <- nodeGen.Length
+                        else
+                            j <- j + 1
+
+                    if bestFound then
+                        Some(NodeC c, (NodeRule(bestL, bestRs), bestO))
+                    else
+                        Some(NodeC c, (field, options))
+            | _, Some leaf, _ ->
+                let rules =
+                    match field with
+                    | NodeRule(_, rs) -> rs
+                    | _ -> [||]
+
+                if rules.Length = 0 then
+                    Some(LeafC leaf, (field, options))
+                else
+                    let _, _, leafSpec, leafGen = getIndexedPosRules rules
+                    let mutable bestOrder = Int32.MaxValue
+                    let mutable bestFound = false
+                    let mutable bestL = Unchecked.defaultof<NewField>
+                    let mutable bestRhs = Unchecked.defaultof<NewField>
+                    let mutable bestO = Unchecked.defaultof<Options>
+                    let mutable specArr = Unchecked.defaultof<_>
+
+                    if leafSpec.TryGetValue(leaf.KeyId.lower, &specArr) then
+                        let mutable i = 0
+                        while not bestFound && i < specArr.Length do
+                            let ord, l, rhs, o = specArr.[i]
+                            if FieldValidators.checkLeftField p Severity.Error ctx l leaf.KeyId then
+                                bestOrder <- ord
+                                bestL <- l
+                                bestRhs <- rhs
+                                bestO <- o
+                                bestFound <- true
+                            i <- i + 1
+
+                    let mutable j = 0
+                    while j < leafGen.Length do
+                        let ord, l, rhs, o = leafGen.[j]
+                        if ord >= bestOrder then
+                            j <- leafGen.Length
+                        elif FieldValidators.checkLeftField p Severity.Error ctx l leaf.KeyId then
+                            bestOrder <- ord
+                            bestL <- l
+                            bestRhs <- rhs
+                            bestO <- o
+                            bestFound <- true
+                            j <- leafGen.Length
+                        else
+                            j <- j + 1
+
+                    if bestFound then
+                        Some(LeafC leaf, (LeafRule(bestL, bestRhs), bestO))
+                    else
+                        Some(LeafC leaf, (field, options))
 
         let childMatch =
             node.Nodes |> Seq.tryFind (fun c -> rangeContainsPos c.Position pos)
@@ -550,53 +766,7 @@ type InfoService
         let fValueClause (ctx, _) valueClause _ = ctx, Some(ValueClauseC valueClause)
 
         let fNode (ctx, _) (node: Node) ((field, options): NewRule) =
-            let newCtx =
-                match options.pushScope with
-                | Some ps ->
-                    { ctx with
-                        RuleContext.scopes = ctx.scopes.PushScopeReset ps }
-                | None ->
-                    match options.replaceScopes with
-                    | Some rs ->
-                        let newctx =
-                            match rs.this, rs.froms with
-                            | Some this, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | Some this, None ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope } }
-                            | None, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | None, None -> ctx
-
-                        match rs.root with
-                        | Some root ->
-                            { newctx with
-                                scopes = { newctx.scopes with Root = root } }
-                        | None -> newctx
-                    | None ->
-                        if
-                            node.Key.StartsWith("event_target:", System.StringComparison.OrdinalIgnoreCase)
-                            || node.Key.StartsWith("parameter:", System.StringComparison.OrdinalIgnoreCase)
-                        then
-                            { ctx with
-                                scopes = ctx.scopes.PushScopeReset anyScope }
-                        else
-                            ctx
-
+            let newCtx = applyNodeOptionsScope ctx node options
             newCtx, (Some(NodeC node))
         // | _ -> newCtx, (Some options, None, Some (NodeC node))
 
@@ -730,52 +900,7 @@ type InfoService
         let fValueClause (ctx, _) _ _ = ctx, (None, None, None)
 
         let fNode (ctx, (_, res, resc)) (node: Node) ((field, options): NewRule) =
-            let newCtx =
-                match options.pushScope with
-                | Some ps ->
-                    { ctx with
-                        RuleContext.scopes = ctx.scopes.PushScopeReset ps }
-                | None ->
-                    match options.replaceScopes with
-                    | Some rs ->
-                        let newctx =
-                            match rs.this, rs.froms with
-                            | Some this, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | Some this, None ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            Scopes = this :: ctx.scopes.PopScope } }
-                            | None, Some froms ->
-                                { ctx with
-                                    scopes =
-                                        { ctx.scopes with
-                                            From = froms
-                                            FromDepth = FromPath.FixedSlots
-                                            FromDepthStack = [] } }
-                            | None, None -> ctx
-
-                        match rs.root with
-                        | Some root ->
-                            { newctx with
-                                scopes = { newctx.scopes with Root = root } }
-                        | None -> newctx
-                    | None ->
-                        if
-                            node.Key.StartsWith("event_target:", System.StringComparison.OrdinalIgnoreCase)
-                            || node.Key.StartsWith("parameter:", System.StringComparison.OrdinalIgnoreCase)
-                        then
-                            { ctx with
-                                scopes = ctx.scopes.PushScopeReset anyScope }
-                        else
-                            ctx
+            let newCtx = applyNodeOptionsScope ctx node options
 
             match options.typeHint, field with
             | Some(t, true), _ -> ctx, (Some options, Some(TypeRef(t, node.Key)), Some(NodeC node))
@@ -903,19 +1028,8 @@ type InfoService
                 match nodes with
                 | [] -> Some rules
                 | node :: rest ->
-                    let noderules, _, _, _, nodeSpecificDict, _ = memoizeRules rules ruleCtx.subtypes
-                    let found, specificRules = nodeSpecificDict.TryGetValue node.KeyId.lower
-
-                    let candidates: seq<NewRule> =
-                        if found then
-                            seq {
-                                yield! specificRules
-                                yield! noderules
-                            }
-                        else
-                            noderules :> seq<NewRule>
-
-                    candidates
+                    let compiled = memoizeRules rules ruleCtx.subtypes
+                    compiled.GetNodeCandidates node.KeyId.lower
                     |> Seq.tryPick (function
                         | NodeRule(l, innerRules), _ when
                             FieldValidators.checkLeftField p Severity.Error ruleCtx l node.KeyId
@@ -924,19 +1038,8 @@ type InfoService
                         | _ -> None)
 
             let tryLeafInfo (rules: NewRule array) (leaf: Leaf) =
-                let _, leafrules, _, _, _, leafSpecificDict = memoizeRules rules ruleCtx.subtypes
-                let found, specificRules = leafSpecificDict.TryGetValue leaf.KeyId.lower
-
-                let candidates: seq<NewRule> =
-                    if found then
-                        seq {
-                            yield! specificRules
-                            yield! leafrules
-                        }
-                    else
-                        leafrules :> seq<NewRule>
-
-                candidates
+                let compiled = memoizeRules rules ruleCtx.subtypes
+                compiled.GetLeafCandidates leaf.KeyId.lower
                 |> Seq.tryPick (function
                     | LeafRule(l, _), _ as rule when FieldValidators.checkLeftField p Severity.Error ruleCtx l leaf.KeyId ->
                         let result = fLeaf (ruleCtx, (None, None, None)) leaf rule
@@ -982,73 +1085,49 @@ type InfoService
               scopes = defaultContext
               warningOnly = false }
 
-        let fChild (node: IClause) ((field, options): NewRule) =
+        let forEachChild (node: IClause) ((field, _options): NewRule) (emit: Child -> NewRule -> unit) =
             let rules =
                 match field with
                 | NodeRule(_, rs) -> rs
                 | ValueClauseRule rs -> rs
                 | _ -> [||]
 
-            let noderules, leafrules, leafvaluerules, valueclauserules, nodeSpecificDict, leafSpecificDict =
-                memoizeRules rules ctx.subtypes
+            let compiled = memoizeRules rules ctx.subtypes
+            let children = node.AllArray
 
-            let inner (child: Child) =
+            for i = 0 to children.Length - 1 do
+                let child = children.[i]
                 match child with
                 | NodeC c ->
                     let keyId = c.KeyId
-                    let found, value = nodeSpecificDict.TryGetValue keyId.lower
-
-                    let rs =
-                        if found then
-                            Seq.append value noderules
-                        else
-                            upcast noderules
-
-                    rs
-                    |> Seq.choose (function
-                        | NodeRule(l, rs), o ->
-                            (if FieldValidators.checkLeftField p Severity.Error ctx l keyId then
-                                 Some struct (NodeC c, ((NodeRule(l, rs)), o))
-                             else
-                                 None)
-                        | _ -> None)
-                | ValueClauseC vc ->
-                    valueclauserules
-                    |> Seq.choose (function
-                        | ValueClauseRule rs, o -> Some struct (ValueClauseC vc, ((ValueClauseRule rs), o))
-                        | _ -> None)
+                    compiled.ForEachNodeCandidate(keyId.lower, fun candidate ->
+                        match candidate with
+                        | NodeRule(l, _), _ ->
+                            if FieldValidators.checkLeftField p Severity.Error ctx l keyId then
+                                emit child candidate
+                        | _ -> ())
+                | ValueClauseC _ ->
+                    compiled.ForEachValueClauseRule(fun candidate ->
+                        match candidate with
+                        | ValueClauseRule _, _ -> emit child candidate
+                        | _ -> ())
                 | LeafC leaf ->
                     let keyId = leaf.KeyId
-                    let found, value = leafSpecificDict.TryGetValue keyId.lower
-
-                    let rs =
-                        if found then
-                            Seq.append value leafrules
-                        else
-                            upcast leafrules
-
-                    rs
-                    |> Seq.choose (function
-                        | LeafRule(l, r), o ->
-                            (if FieldValidators.checkLeftField p Severity.Error ctx l keyId then
-                                 Some struct (LeafC leaf, ((LeafRule(l, r)), o))
-                             else
-                                 None)
-                        | _ -> None)
+                    compiled.ForEachLeafCandidate(keyId.lower, fun candidate ->
+                        match candidate with
+                        | LeafRule(l, _), _ ->
+                            if FieldValidators.checkLeftField p Severity.Error ctx l keyId then
+                                emit child candidate
+                        | _ -> ())
                 | LeafValueC leafvalue ->
                     let keyId = leafvalue.ValueId
-
-                    leafvaluerules
-                    |> Seq.choose (function
-                        | LeafValueRule lv, o ->
-                            (if FieldValidators.checkLeftField p Severity.Error ctx lv keyId then
-                                 Some struct (LeafValueC leafvalue, ((LeafValueRule lv), o))
-                             else
-                                 None)
-                        | _ -> None)
-                | CommentC _ -> Seq.empty
-
-            node.AllArray |> Seq.collect inner
+                    compiled.ForEachLeafValueRule(fun candidate ->
+                        match candidate with
+                        | LeafValueRule lv, _ ->
+                            if FieldValidators.checkLeftField p Severity.Error ctx lv keyId then
+                                emit child candidate
+                        | _ -> ())
+                | CommentC _ -> ()
 
         let skiprootkey (skipRootKey: SkipRootKey) (n: Node) =
             match skipRootKey with
@@ -1080,7 +1159,7 @@ type InfoService
 
                 infoServiceFunction
                     fNode
-                    fChild
+                    forEachChild
                     fLeaf
                     fLeafValue
                     fValueClause
@@ -1160,21 +1239,19 @@ type InfoService
               referenceType = refType
               associatedType = assocType }
 
-        let res = ConcurrentDictionary<string, ResizeArray<ReferenceDetails>>()
+        let res = Dictionary<string, ResizeArray<ReferenceDetails>>()
         let lookup = res.GetAlternateLookup<ReadOnlySpan<char>>()
 
         let addReferenceDetails (s: string) token position isOutgoing referenceLabel referenceType assocType =
             let typename = s.AsSpan().SplitFirst('.')
-            let result, resizeArray = lookup.TryGetValue(typename)
-
-            if result then
+            let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
+            if lookup.TryGetValue(typename, &resizeArray) then
                 resizeArray.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
                 res
             else
                 let newArr = ResizeArray<ReferenceDetails>(4)
                 newArr.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
-                res.TryAdd(typename.ToString(), newArr) |> ignore
-
+                res.[typename.ToString()] <- newArr
                 res
 
         let addReferenceDetailsValue
@@ -1188,9 +1265,8 @@ type InfoService
             assocType
             =
             let typename = s.AsSpan().SplitFirst('.')
-            let result, resizeArray = lookup.TryGetValue(typename)
-
-            if result then
+            let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
+            if lookup.TryGetValue(typename, &resizeArray) then
                 resizeArray.Add(
                     createReferenceDetailsValue
                         (stringManager.InternIdentifierToken typeValue)
@@ -1201,11 +1277,9 @@ type InfoService
                         referenceType
                         assocType
                 )
-
                 res
             else
                 let newArr = ResizeArray<ReferenceDetails>(4)
-
                 newArr.Add(
                     createReferenceDetailsValue
                         (stringManager.InternIdentifierToken typeValue)
@@ -1216,20 +1290,24 @@ type InfoService
                         referenceType
                         assocType
                 )
-
-                res.TryAdd(typename.ToString(), newArr) |> ignore
+                res.[typename.ToString()] <- newArr
                 res
 
-        let fLeaf _ (leaf: Leaf) ((field, options): NewRule) =
+        let refMeta (options: Options) =
             let isOutgoing, referenceLabel =
-                options.referenceDetails
-                |> Option.map (fun (b, s) -> b, Some s)
-                |> Option.defaultValue (true, None)
+                match options.referenceDetails with
+                | Some(b, s) -> b, Some s
+                | None -> true, None
+            let assocType =
+                match options.typeHint with
+                | Some(t, _) -> Some t
+                | None -> None
+            struct (isOutgoing, referenceLabel, assocType)
 
-            let assocType = options.typeHint |> Option.map fst
-
+        let fLeaf _ (leaf: Leaf) ((field, options): NewRule) =
             match field with
             | LeafRule(_, TypeField(TypeType.Simple t)) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails
                     t
                     leaf.ValueId
@@ -1239,6 +1317,7 @@ type InfoService
                     ReferenceType.TypeDef
                     assocType
             | LeafRule(_, TypeField(TypeType.Complex(_, t, _))) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails
                     t
                     leaf.ValueId
@@ -1252,6 +1331,7 @@ type InfoService
 
                 match refHint with
                 | Some(TypeRef(typeName, typeValue)) ->
+                    let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                     addReferenceDetailsValue
                         typeName
                         typeValue
@@ -1263,8 +1343,10 @@ type InfoService
                         assocType
                 | _ -> res
             | LeafRule(TypeField(TypeType.Simple t), _) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails t leaf.KeyId leaf.Position isOutgoing referenceLabel ReferenceType.TypeDef assocType
             | LeafRule(TypeField(TypeType.Complex(_, t, _)), _) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails
                     t
                     leaf.KeyId
@@ -1276,15 +1358,9 @@ type InfoService
             | _ -> res
 
         let fLeafValue _ (leafvalue: LeafValue) (field, options) =
-            let isOutgoing, referenceLabel =
-                options.referenceDetails
-                |> Option.map (fun (b, s) -> b, Some s)
-                |> Option.defaultValue (true, None)
-
-            let assocType = options.typeHint |> Option.map fst
-
             match field with
             | LeafValueRule(TypeField(TypeType.Simple t)) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails
                     t
                     leafvalue.ValueId
@@ -1298,17 +1374,12 @@ type InfoService
         let fComment _ _ _ = res
 
         let fNode _ (node: Node) ((field, options): NewRule) =
-            let isOutgoing, referenceLabel =
-                options.referenceDetails
-                |> Option.map (fun (b, s) -> b, Some s)
-                |> Option.defaultValue (true, None)
-
-            let assocType = options.typeHint |> Option.map fst
-
             match field with
             | NodeRule(TypeField(TypeType.Simple t), _) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails t node.KeyId node.Position isOutgoing referenceLabel ReferenceType.TypeDef assocType
             | NodeRule(TypeField(TypeType.Complex(_, t, _)), _) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 addReferenceDetails
                     t
                     node.KeyId
@@ -1318,6 +1389,7 @@ type InfoService
                     ReferenceType.TypeDefFuzzy
                     assocType
             | NodeRule(JominiGuiField, _) ->
+                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
                 let typename = "gui_type"
 
                 addReferenceDetails
@@ -1493,44 +1565,65 @@ type InfoService
         fLeaf, fLeafValue, fComment, fNode, fValueClause, acc
 
     let allFolds entity =
-        let fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx =
-            Test.mergeFolds getTriggersInEntity getEffectsInEntity
-            |> Test.mergeFolds getDefVarInEntity
-            |> Test.mergeFolds (getTypesInEntity ())
+        let fLeafTyp, fLeafValueTyp, _, fNodeTyp, _, typesInit = getTypesInEntity ()
+        let fLeafVar, fLeafValueVar, _, fNodeVar, _, defvarsInit = getDefVarInEntity
+        let _, _, _, fNodeEff, _, effectsInit = getEffectsInEntity
+        let _, _, _, fNodeTrig, _, triggersInit = getTriggersInEntity
+        let fLeafScope, fLeafValueScope, _, fNodeScope, _, eventTargetsCtor = getSavedScopesInEntity
 
-        let types, (defvars, (effects, triggers)) =
-            foldCollect infoService fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
+        let mutable types = typesInit
+        let mutable defvars = defvarsInit
+        let mutable effects = effectsInit
+        let mutable triggers = triggersInit
+        let eventtargets = eventTargetsCtor ()
 
-        let fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx = getSavedScopesInEntity
-        let fValueClause = (fun c r vc rul -> c, fValueClause c r vc rul)
+        let fLeaf (ctx: RuleContext) () (leaf: Leaf) (rule: NewRule) =
+            types <- fLeafTyp types leaf rule
+            defvars <- fLeafVar defvars leaf rule
+            fLeafScope ctx eventtargets leaf rule |> ignore
 
-        let eventtargets =
-            foldCollect
-                depthInfoService
-                fLeaf
-                fLeafValue
-                fComment
-                (fNodeContextAugmenter fNode)
-                fValueClause
-                (ctx ())
-                entity.entity
-                entity.logicalpath
+        let fLeafValue (ctx: RuleContext) () (lv: LeafValue) (rule: NewRule) =
+            types <- fLeafValueTyp types lv rule
+            defvars <- fLeafValueVar defvars lv rule
+            fLeafValueScope ctx eventtargets lv rule |> ignore
 
-        (types, defvars, triggers, effects, eventtargets)
+        let fNode (ctx: RuleContext) () (node: Node) (rule: NewRule) =
+            types <- fNodeTyp types node rule
+            defvars <- fNodeVar defvars node rule
+            effects <- fNodeEff effects node rule
+            triggers <- fNodeTrig triggers node rule
+            fNodeScope ctx eventtargets node rule |> ignore
+
+        let fComment _ () _ _ = ()
+        let fValueClause c () _ _ = c, ()
+
+        foldCollect
+            depthInfoServiceIter
+            fLeaf
+            fLeafValue
+            fComment
+            (fNodeContextAugmenter fNode)
+            fValueClause
+            ()
+            entity.entity
+            entity.logicalpath
+
+        // Return tuple matches Compute.fs contract: (types, defvars, effects, triggers, eventtargets)
+        (types, defvars, effects, triggers, eventtargets)
 
     let singleFold (fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx) entity =
-        foldCollect infoService fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
+        foldCollect infoServiceIter fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
     // Try building a specialized fold which builds a single array instead of folding
 
     let singleDepthFold (fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx) entity =
-        foldCollect depthInfoService fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
+        foldCollect depthInfoServiceIter fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
 
     let getSavedScopesInEntityFolder entity =
         let fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx = getSavedScopesInEntity
         let fValueClause = (fun c r vc rul -> c, fValueClause c r vc rul)
 
         foldCollect
-            depthInfoService
+            depthInfoServiceIter
             fLeaf
             fLeafValue
             fComment
@@ -1642,7 +1735,7 @@ type InfoService
         let ctx = OK
 
         let res =
-            foldCollect infoService fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
+            foldCollect infoServiceIter fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
 
         res
 
@@ -1729,7 +1822,7 @@ type InfoService
 
         let fComment keys _ _ = keys
         let fValueClause keys _ _ = keys
-        foldCollect infoService fLeaf fLeafValue fComment fNode fValueClause Set.empty entity.entity entity.logicalpath
+        foldCollect infoServiceIter fLeaf fLeafValue fComment fNode fValueClause Set.empty entity.entity entity.logicalpath
 
     member _.GetInfo(pos: pos, entity: Entity) =
         (getInfoAtPos pos entity) |> Option.map (fun (p, e) -> p.scopes, e)

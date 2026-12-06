@@ -42,13 +42,15 @@ module Utils =
     let normalizeParameterKey (key: string) =
         key.Trim().Trim('$') |> parameterName
 
+    let private bracketEndChars = [| ']'; ' '; '\t'; '\r'; '\n' |]
+
     let bracketParameterName (text: string) =
         let text = text.TrimStart()
-        if text.StartsWith("[[") then
+        if text.StartsWith("[[", StringComparison.Ordinal) then
             let inner = text.Substring(2).TrimStart()
-            let negated = inner.StartsWith("!")
+            let negated = inner.Length > 0 && inner.[0] = '!'
             let inner = if negated then inner.Substring(1).TrimStart() else inner
-            let endIndex = inner.IndexOfAny([| ']'; ' '; '\t'; '\r'; '\n' |])
+            let endIndex = inner.IndexOfAny(bracketEndChars)
             let paramName =
                 if endIndex >= 0 then inner.Substring(0, endIndex).Trim()
                 else inner.Trim()
@@ -232,11 +234,12 @@ type StringMetadata =
 [<Sealed>]
 type StringResourceManager() =
     // TODO: Replace with arrays?
-    let strings = new ConcurrentDictionary<string, StringTokens>()
-    let ints = new ConcurrentDictionary<StringToken, string>()
-    let metadata = new ConcurrentDictionary<StringToken, StringMetadata>()
+    let initConcurrency = max 8 (Environment.ProcessorCount * 2)
+    let strings = new ConcurrentDictionary<string, StringTokens>(initConcurrency, 16384)
+    let ints = new ConcurrentDictionary<StringToken, string>(initConcurrency, 32768)
+    let metadata = new ConcurrentDictionary<StringToken, StringMetadata>(initConcurrency, 32768)
     [<NonSerialized>]
-    let mutable internLocks = Array.init 64 (fun _ -> obj ())
+    let mutable internLocks = Array.init 256 (fun _ -> obj ())
 
     let mutable i = 0
 
@@ -290,7 +293,7 @@ type StringResourceManager() =
 
     [<OnDeserialized>]
     member _.OnDeserialized(_context: StreamingContext) =
-        internLocks <- Array.init 64 (fun _ -> obj ())
+        internLocks <- Array.init 256 (fun _ -> obj ())
 
     member _.InternIdentifierToken(s: string) : StringTokens =
         match strings.TryGetValue(s) with
@@ -341,17 +344,18 @@ module Utils2 =
 
         interface IEqualityComparer<char> with
             member _.Equals(x, y) =
-                if x = y then true
-                else if Char.IsUpper y then Char.ToUpperInvariant x = y
-                else Char.ToLowerInvariant x = y
+                Char.ToLowerInvariant x = Char.ToLowerInvariant y
 
-            member _.GetHashCode(c) = c.GetHashCode()
+            member _.GetHashCode(c) =
+                (Char.ToLowerInvariant c).GetHashCode()
 
     [<Sealed>]
     type LowerStringSparseTrie() =
         let trie = Trie(CharacterComparer.Default)
 
         let idValueList = ResizeArray<StringTokens>()
+        let macroTemplates = ResizeArray<string>()
+        let mutable macroTemplateSet: HashSet<string> | null = null
 
         member this.Contains(key: string) =
             if key <> "" then trie.Contains key else false
@@ -376,6 +380,13 @@ module Utils2 =
                 trie.Add(value) |> ignore
                 idValueList.Add(StringResource.stringManager.InternIdentifierToken value)
 
+                if value.IndexOf('$') >= 0 then
+                    if isNull macroTemplateSet then
+                        macroTemplateSet <- HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+                    if macroTemplateSet.Add(value) then
+                        macroTemplates.Add(value)
+
         member this.Add(value: string) =
             if value <> "" then
                 trie.Add(value) |> ignore
@@ -387,6 +398,7 @@ module Utils2 =
             idValueList |> Seq.map (fun i -> StringResource.stringManager.GetStringForIDs i)
 
         member _.IdCount = idValueList.Count
+        member _.MacroTemplates = macroTemplates
 
     type PrefixOptimisedStringSet = LowerStringSparseTrie
 
@@ -425,6 +437,11 @@ module NameSuggestion =
         elif length <= 12 then 2
         else 3
 
+    let inline private fastLower (c: char) =
+        if c >= 'A' && c <= 'Z' then char (int c + 32)
+        elif c < '\u0080' then c
+        else Char.ToLowerInvariant c
+
     let private levenshteinWithinBuffers
         (maxDist: int)
         (a: string)
@@ -436,8 +453,12 @@ module NameSuggestion =
             ValueNone
         else
             let la, lb = a.Length, b.Length
-            for j in 0..lb do
+            let inf = maxDist + 1
+            let initEnd = min lb maxDist
+            for j in 0..initEnd do
                 prev.[j] <- j
+            if initEnd < lb then
+                prev.[initEnd + 1] <- inf
 
             let mutable prev = prev
             let mutable curr = curr
@@ -445,13 +466,24 @@ module NameSuggestion =
             let mutable i = 1
 
             while not exceeded && i <= la do
-                curr.[0] <- i
-                let mutable rowMin = i
-                let ca = Char.ToLowerInvariant a.[i - 1]
+                let jStart = max 1 (i - maxDist)
+                let jEnd = min lb (i + maxDist)
+                let mutable rowMin = inf
+                if jStart = 1 then
+                    curr.[0] <- i
+                    rowMin <- i
+                else
+                    curr.[jStart - 1] <- inf
+                if jEnd < lb then
+                    curr.[jEnd + 1] <- inf
+                let ca = fastLower a.[i - 1]
 
-                for j in 1..lb do
-                    let cost = if ca = Char.ToLowerInvariant b.[j - 1] then 0 else 1
-                    let v = min (min (curr.[j - 1] + 1) (prev.[j] + 1)) (prev.[j - 1] + cost)
+                for j in jStart..jEnd do
+                    let cost = if ca = fastLower b.[j - 1] then 0 else 1
+                    let fromUp = if j <= i - 1 + maxDist then prev.[j] + 1 else inf
+                    let fromLeft = curr.[j - 1] + 1
+                    let fromDiag = prev.[j - 1] + cost
+                    let v = min (min fromLeft fromUp) fromDiag
                     curr.[j] <- v
                     if v < rowMin then rowMin <- v
 
@@ -514,8 +546,75 @@ module NameSuggestion =
                 ArrayPool<int>.Shared.Return prev
                 ArrayPool<int>.Shared.Return curr
 
+    [<Literal>]
+    let private MaxCachedSuggestionsPerOwner = 32768
+
+    type private OwnerSuggestionCache() =
+        member val Snapshot: string array | null = null with get, set
+        member val Results = ConcurrentDictionary<string, string>(StringComparer.Ordinal)
+
+    let private suggestionCaches = ConditionalWeakTable<obj, OwnerSuggestionCache>()
+
+    let private suggestClosestArray (value: string) (candidates: string array) : string option =
+        if isNull value || value.Length < 4 || candidates.Length = 0 then
+            None
+        else
+            let maxDist = maxDistanceFor value.Length
+            let targetLen = value.Length
+            let mutable best: string option = None
+            let mutable bestDist = maxDist + 1
+            let maxRowLength = targetLen + maxDist + 1
+            let prev = ArrayPool<int>.Shared.Rent maxRowLength
+            let curr = ArrayPool<int>.Shared.Rent maxRowLength
+
+            try
+                let limit = min candidates.Length MaxCandidates
+                let mutable idx = 0
+                while bestDist > 1 && idx < limit do
+                    let candidate = candidates.[idx]
+                    idx <- idx + 1
+                    if not (isNull candidate) && candidate.Length > 0 then
+                        let budget = bestDist - 1
+                        if abs (candidate.Length - targetLen) <= budget then
+                            match levenshteinWithinBuffers budget value candidate prev curr with
+                            | ValueSome d when d >= 1 ->
+                                bestDist <- d
+                                best <- Some candidate
+                            | _ -> ()
+                best
+            finally
+                ArrayPool<int>.Shared.Return prev
+                ArrayPool<int>.Shared.Return curr
+
     /// Formats " (did you mean 'x'?)" for appending to an error message, or "".
     let didYouMean (value: string) (candidates: string seq) =
         match suggestClosest value candidates with
         | Some s -> $" (did you mean '%s{s}'?)"
         | None -> ""
+
+    /// Bounded per-candidate-set memoized variant of didYouMean; snapshots the
+    /// capped candidate list into a flat array once per `owner` to avoid repeated
+    /// trie traversals, and automatically reclaims with `owner` via ConditionalWeakTable.
+    let didYouMeanCached (owner: obj) (value: string) (candidates: string seq) =
+        if isNull value || value.Length < 4 then
+            ""
+        else
+            let state = suggestionCaches.GetOrCreateValue(owner)
+            match state.Results.TryGetValue(value) with
+            | true, cached -> cached
+            | false, _ ->
+                let snap =
+                    let existing = state.Snapshot
+                    if not (isNull existing) then
+                        existing
+                    else
+                        let arr = candidates |> Seq.truncate MaxCandidates |> Seq.toArray
+                        state.Snapshot <- arr
+                        arr
+                let formatted =
+                    match suggestClosestArray value snap with
+                    | Some s -> $" (did you mean '%s{s}'?)"
+                    | None -> ""
+                if state.Results.Count < MaxCachedSuggestionsPerOwner then
+                    state.Results.TryAdd(value, formatted) |> ignore
+                formatted

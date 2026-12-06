@@ -38,19 +38,31 @@ public static partial class FieldValidatorsHelper
         ReadOnlySpan<char> fileName
     )
     {
-        bool exists = false;
+        if (
+            pathOptions.pathFile is not null
+            && !fileName.Equals(pathOptions.pathFile.Value.AsSpan(), StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return false;
+        }
+
+        if (
+            pathOptions.pathExtension is not null
+            && !Path.GetExtension(fileName)
+                .Equals(pathOptions.pathExtension.Value.AsSpan(), StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            return false;
+        }
+
         if (pathOptions.pathStrict)
         {
             foreach (string path in pathOptions.paths)
             {
-                if (
-                    path.Replace('\\', '/')
-                        .AsSpan()
-                        .Equals(directory, StringComparison.OrdinalIgnoreCase)
-                )
+                var pSpan = path.Contains('\\') ? path.Replace('\\', '/').AsSpan() : path.AsSpan();
+                if (pSpan.Equals(directory, StringComparison.OrdinalIgnoreCase))
                 {
-                    exists = true;
-                    break;
+                    return true;
                 }
             }
         }
@@ -58,47 +70,15 @@ public static partial class FieldValidatorsHelper
         {
             foreach (string path in pathOptions.paths)
             {
-                if (
-                    directory.StartsWith(
-                        path.Replace('\\', '/'),
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                )
+                var pSpan = path.Contains('\\') ? path.Replace('\\', '/').AsSpan() : path.AsSpan();
+                if (directory.StartsWith(pSpan, StringComparison.OrdinalIgnoreCase))
                 {
-                    exists = true;
-                    break;
+                    return true;
                 }
             }
         }
 
-        bool isValidFileName;
-        if (pathOptions.pathFile is null)
-        {
-            isValidFileName = true;
-        }
-        else
-        {
-            isValidFileName = fileName.Equals(
-                pathOptions.pathFile.Value.AsSpan(),
-                StringComparison.OrdinalIgnoreCase
-            );
-        }
-
-        bool isValidExtension;
-        if (pathOptions.pathExtension is null)
-        {
-            isValidExtension = true;
-        }
-        else
-        {
-            var extension = Path.GetExtension(fileName);
-            isValidExtension = extension.Equals(
-                pathOptions.pathExtension.Value.AsSpan(),
-                StringComparison.OrdinalIgnoreCase
-            );
-        }
-
-        return exists && isValidFileName && isValidExtension;
+        return false;
     }
 
     public static bool IsValidDate(string date)

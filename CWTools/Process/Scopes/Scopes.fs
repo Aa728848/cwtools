@@ -33,13 +33,19 @@ type EffectDictionary(effects: Effect seq) =
     let mutable dictionary: FrozenDictionary<int, Effect> =
         FrozenDictionary<int, Effect>.Empty
 
+    let mutable byName: FrozenDictionary<string, Effect> =
+        FrozenDictionary<string, Effect>.Empty
+
     do
         let tempDict = System.Collections.Generic.Dictionary<int, Effect>()
+        let tempByName = System.Collections.Generic.Dictionary<string, Effect>(StringComparer.OrdinalIgnoreCase)
 
         for e in effects do
             tempDict[e.Name.lower] <- e
+            tempByName[e.Name.GetString()] <- e
 
         dictionary <- tempDict.ToFrozenDictionary()
+        byName <- tempByName.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase)
 
     new() = EffectDictionary(Seq.empty)
 
@@ -48,8 +54,14 @@ type EffectDictionary(effects: Effect seq) =
         if found then Some value else None
 
     member this.TryFind(key: string) =
-        let s = StringResource.stringManager.InternIdentifierToken key
-        this.TryFind s
+        if isNull key then
+            None
+        elif key.Length >= 2 && key.[0] = '"' && key.[key.Length - 1] = '"' then
+            let s = StringResource.stringManager.InternIdentifierToken key
+            this.TryFind s
+        else
+            let found, value = byName.TryGetValue key
+            if found then Some value else None
 
     member this.Values = dictionary.Values
 
@@ -123,7 +135,7 @@ type ScopeContext =
             Scopes = this.PopScope }
 
     member this.GetFrom i =
-        if this.From.Length >= i then
+        if i >= 1 && this.From.Length >= i then
             (this.From.Item(i - 1))
         else
             this.Root.AnyScope
@@ -186,26 +198,31 @@ module Scopes =
         | None -> context
         | Some ps -> context.PushScopeReset ps
 
+    let private groupStartChars = System.Buffers.SearchValues.Create("([{")
+
     let private splitOnDotsOutsideGroups (key: string) =
-        let parts = ResizeArray<string>()
-        let mutable depth = 0
-        let mutable start = 0
+        if key.IndexOf('.') < 0 then
+            [| key |]
+        else
+            let parts = ResizeArray<string>()
+            let mutable depth = 0
+            let mutable start = 0
 
-        for i = 0 to key.Length - 1 do
-            match key.[i] with
-            | '('
-            | '['
-            | '{' -> depth <- depth + 1
-            | ')'
-            | ']'
-            | '}' when depth > 0 -> depth <- depth - 1
-            | '.' when depth = 0 ->
-                parts.Add(key.Substring(start, i - start))
-                start <- i + 1
-            | _ -> ()
+            for i = 0 to key.Length - 1 do
+                match key.[i] with
+                | '('
+                | '['
+                | '{' -> depth <- depth + 1
+                | ')'
+                | ']'
+                | '}' when depth > 0 -> depth <- depth - 1
+                | '.' when depth = 0 ->
+                    parts.Add(key.Substring(start, i - start))
+                    start <- i + 1
+                | _ -> ()
 
-        parts.Add(key.Substring start)
-        parts.ToArray()
+            parts.Add(key.Substring start)
+            parts.ToArray()
 
     let private splitScopePath (key: string) =
         let atIndex = key.IndexOf('@')
@@ -500,20 +517,23 @@ module Scopes =
                                     (context, struct (false, false)), WrongScope(nextKey, current, ss, None)
 
                     let inner2 = fun a b l -> inner a b l |> (fun (c, d) -> c, Some d)
-                    // Try just the raw string first
-                    let rawKeys = splitScopePathWithLast key
+                    let hasAt = key.IndexOf('@') >= 0
+                    let hasDot = key.IndexOf('.') >= 0
 
                     let rawRes2 =
                         if hoi4TargetedHardcodedVariables then
                             let rawRes =
-                                rawKeys
-                                |> Array.fold
-                                    (fun ((c, b), r) (k, l) ->
-                                        match r with
-                                        | None -> inner2 (c, b) k l
-                                        | Some(NewScope(x, i, _)) -> inner2 (x, b) k l
-                                        | Some x -> (c, b), Some x)
-                                    ((source, struct (true, false)), None)
+                                if not hasDot then
+                                    inner2 (source, struct (true, false)) key true
+                                else
+                                    splitScopePathWithLast key
+                                    |> Array.fold
+                                        (fun ((c, b), r) (k, l) ->
+                                            match r with
+                                            | None -> inner2 (c, b) k l
+                                            | Some(NewScope(x, i, _)) -> inner2 (x, b) k l
+                                            | Some x -> (c, b), Some x)
+                                        ((source, struct (true, false)), None)
 
                             match rawRes with
                             | (_, _), None -> NotFound
@@ -528,6 +548,12 @@ module Scopes =
                             NotFound
 
                     match rawRes2 with
+                    | NotFound
+                    | VarNotFound _
+                        when hoi4TargetedHardcodedVariables
+                             && not hasAt
+                             && (not hasDot || key.AsSpan().IndexOfAny(groupStartChars) < 0) ->
+                        rawRes2
                     | NotFound
                     | VarNotFound _ ->
 

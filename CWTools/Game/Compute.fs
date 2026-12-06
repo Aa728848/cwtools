@@ -31,22 +31,29 @@ let computeCoreEntityData (infoService: unit -> InfoService option) (e: Entity) 
 
 let extractNodeParameters (node: Node) : string list =
     let getDollarText (s: string) acc =
-        s.Split('$')
-        |> Array.mapi (fun i s -> i, s)
-        |> Array.fold (fun acc (i, s) ->
-            if i % 2 = 1 then
-                parameterName s :: acc
-            else acc) acc
+        if s.IndexOf('$') < 0 then
+            acc
+        else
+            let parts = s.Split('$')
+            let mutable acc = acc
+            let mutable i = 1
+            while i < parts.Length do
+                acc <- parameterName parts.[i] :: acc
+                i <- i + 2
+            acc
     // 提取 [[PARAM] 和 [[!PARAM] 条件块中的参数名（扫描字符串中所有 [[ 出现位置）
     let getBracketText (s: string) acc =
-        let mutable acc = acc
-        let mutable idx = s.IndexOf("[[")
-        while idx >= 0 do
-            match bracketParameterNameOnly (s.Substring(idx)) with
-            | Some paramName -> acc <- paramName :: acc
-            | None -> ()
-            idx <- s.IndexOf("[[", idx + 2)
-        acc
+        let mutable idx = s.IndexOf("[[", StringComparison.Ordinal)
+        if idx < 0 then
+            acc
+        else
+            let mutable acc = acc
+            while idx >= 0 do
+                match bracketParameterNameOnly (s.Substring(idx)) with
+                | Some paramName -> acc <- paramName :: acc
+                | None -> ()
+                idx <- s.IndexOf("[[", idx + 2, StringComparison.Ordinal)
+            acc
     let extractText (s: string) acc = getDollarText s (getBracketText s acc)
     let fNode =
         (fun (x: Node) acc ->

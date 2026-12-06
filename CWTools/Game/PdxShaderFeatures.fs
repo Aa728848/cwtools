@@ -781,45 +781,6 @@ module PdxShaderFeatures =
           CompletionResponse.CreateSnippet("CreateScaleMatrix", "CreateScaleMatrix(${1:scale})", Some "float4x4: Creates a 4x4 uniform or non-uniform scale matrix")
           CompletionResponse.CreateSnippet("tex2Dlod0", "tex2Dlod0(${1:sampler}, ${2:uv})", Some "float4: 2D texture lookup at mipmap LOD level 0 (vertex shader safe)") ]
 
-    /// PDX platform semantics and common conditional macros from vanilla shaders
-    let private hlslPdxDirectives =
-        [ // Platform semantics (defines_hlsl.fxh)
-          "PDX_POSITION"; "PDX_COLOR"
-          "PDX_DIRECTX_9"; "PDX_DIRECTX_11"; "PDX_OPENGL"; "PDX_ORBIS"
-          // Mesh features
-          "PDX_MESH_UV1"; "PDX_FOUR_SPLITS"
-          // Lighting model selection
-          "PDX_LEGACY_BLINN_PHONG"; "PDX_IMPROVED_BLINN_PHONG"
-          // Debug toggles
-          "PDX_DEBUG_NORMAL"; "PDX_DEBUG_DIFFUSE"; "PDX_DEBUG_SPEC"
-          "PDX_DEBUG_GLOSSINESS"; "PDX_DEBUG_SHADOW"
-          "PDX_DEBUG_SUN_LIGHT"; "PDX_DEBUG_SUN_LIGHT_WITH_SHADOW"
-          "PDX_DEBUG_SYSTEM_LIGHT"; "PDX_DEBUG_AMBIENT"; "PDX_DEBUG_CAMERA_LIGHTS"
-          // PDX compat helpers (defines_hlsl.fxh)
-          "vec2"; "vec3"; "vec4"
-          "CastTo3x3"; "Create3x3"; "GetMatrixData"
-          "uintIfSupported"; "tex2Dlod0"
-          // Common feature flags (used in Defines = { })
-          "PIXEL_SHADER"; "VERTEX_SHADER"
-          "IS_SHADOW"; "IS_PLANET"; "IS_STAR"; "IS_RING"; "IS_CLOUDS"
-          "IS_NEBULA"; "IS_HOLOGRAM"; "IS_NEUTRON_STAR_SHELL"
-          "IS_BORDER"; "IS_CHARACTER"; "IS_CITY"; "IS_ENVIRONMENT"; "IS_ROOM"; "IS_TRAIL"
-          "EMISSIVE"; "EMISSIVE_FLOW"; "EMISSIVE_NOISE"; "GLOSSY_EMISSIVE"
-          "DISSOLVE"; "DISSOLVE_USE_EROSION"
-          "ALPHA_TEST"; "ALPHA_OVERRIDE"
-          "ANIMATE_UV"; "ANIMATE_UV_ALPHA"; "ANIMATE_UV_UP"; "ANIMATED"
-          "ADD_COLOR"; "COLORED"; "BLOOM"; "HDR"; "CLOAKED"
-          "USE_EMPIRE_COLOR"; "USE_EMPIRE_COLOR_MASK_FOR_EMISSIVE"
-          "USE_FLOWMAP"; "USE_HUE_SHIFT_MASK"; "USE_NORMALMAP_AS_ALPHA"
-          "GUI_ICON"; "CUSTOM_DIFFUSE"; "HAIR"; "CLOTHES"
-          "MASKING"; "HUE_SHIFT"; "RIM_LIGHT"
-          "NO_BILLBOARD"; "NO_PLANET_EMISSIVE"; "NO_ALPHA_MULTIPLIED_EMISSIVE"
-          "SHADOW_PCF"; "SHADOW_MULTI_TAP"
-          "HEALTH_BAR"; "PROGRESS_BAR"; "BUTTON_STATES"; "DISABLED"
-          "UNIFORM_WIDTH"; "RIPPLE_UV"; "FLOWMAP"
-          "BLEND_TO_DIFFUSE_ALPHA"; "APPLY_EMISSIVE_TO_ALPHA"
-          "COLOR_LUT"; "PLANET_LIGHTS_EMISSIVE"; "YCOCG" ]
-
     /// Paradox system-injected global variables (matrices, lighting, camera variables)
     let hlslPdxGlobals =
         [ // System transformation matrices

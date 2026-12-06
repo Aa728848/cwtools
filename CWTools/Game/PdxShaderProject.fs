@@ -529,11 +529,13 @@ module PdxShaderProject =
                     )
 
                     if stack |> List.exists (fun item -> item.canonicalPath = best.canonicalPath) then
-                        let chain =
-                            best :: (stack |> List.takeWhile (fun item -> item.canonicalPath <> best.canonicalPath))
+                        let between =
+                            stack
+                            |> List.takeWhile (fun item -> item.canonicalPath <> best.canonicalPath)
+                            |> List.rev
+                            |> List.map _.displayPath
 
-                        let cyclePath =
-                            (chain |> List.rev |> List.map _.displayPath) @ [ best.displayPath ]
+                        let cyclePath = best.displayPath :: (between @ [ best.displayPath ])
 
                         problems.Add(
                             CyclicInclude(snapshot.displayPath, includeEntry.target, includeEntry.start, includeEntry.length, cyclePath)

@@ -37,6 +37,7 @@
         <Compile Include="ShaderBaselineTests.fs"/>
         <Compile Include="ProcessTests.fs"/>
         <Compile Include="ParserTests.fs"/>
+        <Compile Include="BugPropertyTests.fs"/>
     </ItemGroup>
     <ItemGroup>
         <EmbeddedResource Include="testfiles/embeddedtest/embedded/**"/>

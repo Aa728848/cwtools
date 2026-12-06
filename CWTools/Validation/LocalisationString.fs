@@ -250,27 +250,40 @@ module LocalisationString =
             | Failure _ -> []
 
         let processEntry (m: Entry) =
-            let locElements = parseLocString m.desc "" |> extractResult
+            let desc = m.desc
 
-            let commands =
-                locElements
-                |> List.choose (function
-                    | Command s -> Some s
-                    | _ -> None)
+            if String.IsNullOrEmpty desc || (desc.IndexOf('$') < 0 && desc.IndexOf('[') < 0) then
+                { LocEntry.key = m.key
+                  value = m.value
+                  desc = desc
+                  position = m.position
+                  refs = []
+                  commands = []
+                  jominiCommands = []
+                  scopes = []
+                  errorRanges = m.errorRange }
+            else
+                let locElements = parseLocString desc "" |> extractResult
 
-            { LocEntry.key = m.key
-              value = m.value
-              desc = m.desc
-              position = m.position
-              refs =
-                locElements
-                |> List.choose (function
-                    | Ref s -> Some s
-                    | _ -> None)
-              commands = commands
-              jominiCommands = []
-              scopes = commands |> List.map (fun s -> localisationCommandValidator defaultContext s)
-              errorRanges = m.errorRange }
+                let commands =
+                    locElements
+                    |> List.choose (function
+                        | Command s -> Some s
+                        | _ -> None)
+
+                { LocEntry.key = m.key
+                  value = m.value
+                  desc = desc
+                  position = m.position
+                  refs =
+                    locElements
+                    |> List.choose (function
+                        | Ref s -> Some s
+                        | _ -> None)
+                  commands = commands
+                  jominiCommands = []
+                  scopes = commands |> List.map (fun s -> localisationCommandValidator defaultContext s)
+                  errorRanges = m.errorRange }
 
         api
         |> (fun (lang, entries) -> lang, entries |> Map.map (fun _ entry -> processEntry entry))
