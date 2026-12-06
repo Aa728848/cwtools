@@ -64,26 +64,43 @@ and [<Sealed>] Leaf =
     val mutable Trivia: Trivia option
 
     member this.Key
-        with get () = StringResource.stringManager.GetStringForID(this.KeyId.normal).Trim quoteChar
+        with get () =
+            let s = StringResource.stringManager.GetStringForID(this.KeyId.normal)
+            if s.Length > 0 && (s.[0] = '"' || s.[s.Length - 1] = '"') then s.Trim quoteChar else s
         and set value = this.KeyId <- StringResource.stringManager.InternIdentifierToken(value)
 
     member this.ValueId = this._valueId
+
+    static member internal InternValueToken(value: Value) : StringTokens =
+        match value with
+        | Value.String tok -> tok
+        | Value.Bool b -> StringResource.stringManager.GetBoolToken(b)
+        | _ -> StringResource.stringManager.InternIdentifierToken(value.ToString())
 
     member this.Value
         with get () = this._value
         and set value =
             this._value <- value
-            this._valueId <- StringResource.stringManager.InternIdentifierToken(value.ToString())
+            this._valueId <- Leaf.InternValueToken(value)
 
     member this.ValueText =
-        StringResource.stringManager.GetStringForID(this.ValueId.normal).Trim quoteChar
+        let s = StringResource.stringManager.GetStringForID(this.ValueId.normal)
+        if s.Length > 0 && (s.[0] = '"' || s.[s.Length - 1] = '"') then s.Trim quoteChar else s
 
     member this.ToRaw =
         KeyValue(PosKeyValue(this.Position, KeyValueItem(Key(this.Key), this.Value, this.Operator)))
 
+    internal new(keyId: StringTokens, valueId: StringTokens, value: Value, pos: range, op: Operator, trivia: Trivia option) =
+        { KeyId = keyId
+          _valueId = valueId
+          _value = value
+          Position = pos
+          Operator = op
+          Trivia = trivia }
+
     new(key: string, value: Value, pos: range, op: Operator) =
         { KeyId = StringResource.stringManager.InternIdentifierToken(key)
-          _valueId = StringResource.stringManager.InternIdentifierToken(value.ToString())
+          _valueId = Leaf.InternValueToken(value)
           _value = value
           Position = pos
           Operator = op
@@ -106,20 +123,22 @@ and [<Sealed>] Leaf =
 
 and [<Sealed>] LeafValue(value: Value, ?pos: range) =
     member val Trivia: Trivia option = None with get, set
-    member val ValueId = StringResource.stringManager.InternIdentifierToken(value.ToString()) with get, set
+    member val ValueId = Leaf.InternValueToken(value) with get, set
     member val private _value = value with get, set
 
     member this.Value
         with get () = this._value
         and set value =
             this._value <- value
-            this.ValueId <- StringResource.stringManager.InternIdentifierToken(value.ToString())
+            this.ValueId <- Leaf.InternValueToken(value)
 
     member this.ValueText =
-        StringResource.stringManager.GetStringForID(this.ValueId.normal).Trim quoteChar
+        let s = StringResource.stringManager.GetStringForID(this.ValueId.normal)
+        if s.Length > 0 && (s.[0] = '"' || s.[s.Length - 1] = '"') then s.Trim quoteChar else s
 
     member this.Key =
-        StringResource.stringManager.GetStringForID(this.ValueId.normal).Trim quoteChar
+        let s = StringResource.stringManager.GetStringForID(this.ValueId.normal)
+        if s.Length > 0 && (s.[0] = '"' || s.[s.Length - 1] = '"') then s.Trim quoteChar else s
 
     member val Position = defaultArg pos range.Zero
     member this.ToRaw = Value(this.Position, this._value)
@@ -143,89 +162,97 @@ and Child =
     | ValueClauseC of valueclause: ValueClause
 
 and [<Sealed>] ValueClause(keys: Value[], pos: range) =
-    let mutable _keys =
-        keys
-        |> Array.map (fun v -> StringResource.stringManager.InternIdentifierToken(v.ToString()))
+    static let extractNodes (snapshot: Child array) : Node array =
+        if snapshot.Length = 0 then Array.empty
+        else
+            let mutable count = 0
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with | NodeC _ -> count <- count + 1 | _ -> ()
+            if count = 0 then Array.empty
+            else
+                let arr = Array.zeroCreate<Node> count
+                let mutable pos = 0
+                for i = 0 to snapshot.Length - 1 do
+                    match snapshot.[i] with | NodeC n -> arr.[pos] <- n; pos <- pos + 1 | _ -> ()
+                arr
 
-    let bothFind (x: string) =
-        function
-        | NodeC n when n.Key == x -> true
-        | LeafC l when l.Key == x -> true
-        | _ -> false
+    static let extractLeaves (snapshot: Child array) : Leaf array =
+        if snapshot.Length = 0 then Array.empty
+        else
+            let mutable count = 0
+            for i = 0 to snapshot.Length - 1 do
+                match snapshot.[i] with | LeafC _ -> count <- count + 1 | _ -> ()
+            if count = 0 then Array.empty
+            else
+                let arr = Array.zeroCreate<Leaf> count
+                let mutable pos = 0
+                for i = 0 to snapshot.Length - 1 do
+                    match snapshot.[i] with | LeafC l -> arr.[pos] <- l; pos <- pos + 1 | _ -> ()
+                arr
+
+    let mutable _keys =
+        if keys.Length = 0 then Array.empty
+        else keys |> Array.map Leaf.InternValueToken
 
     let mutable all: Child array = Array.empty
     let mutable _leaves: Leaf array | null = null
     let mutable _nodes: Node array | null = null
 
-    let reset () =
-        _leaves <- null
-        _nodes <- null
-
+    let reset () = _leaves <- null; _nodes <- null
     let nodes () =
         let cached = _nodes
-
-        if not (isNull cached) then
-            cached
-        else
-            let snapshot = all
-            let mutable count = 0
-
-            for i = 0 to snapshot.Length - 1 do
-                match snapshot.[i] with
-                | NodeC _ -> count <- count + 1
-                | _ -> ()
-
-            let result =
-                if count = 0 then
-                    Array.empty
-                else
-                    let arr = Array.zeroCreate<Node> count
-                    let mutable pos = 0
-
-                    for i = 0 to snapshot.Length - 1 do
-                        match snapshot.[i] with
-                        | NodeC n ->
-                            arr.[pos] <- n
-                            pos <- pos + 1
-                        | _ -> ()
-
-                    arr
-
-            _nodes <- result
-            result
-
+        if not (isNull cached) then cached else let r = extractNodes all in _nodes <- r; r
     let leaves () =
         let cached = _leaves
+        if not (isNull cached) then cached else let r = extractLeaves all in _leaves <- r; r
 
-        if not (isNull cached) then
-            cached
-        else
-            let snapshot = all
-            let mutable count = 0
+    static member internal ExtractNodes(snapshot: Child array) : Node array = extractNodes snapshot
+    static member internal ExtractLeaves(snapshot: Child array) : Leaf array = extractLeaves snapshot
 
-            for i = 0 to snapshot.Length - 1 do
-                match snapshot.[i] with
-                | LeafC _ -> count <- count + 1
-                | _ -> ()
+    static member internal BothFind (x: string) =
+        function | NodeC n when n.Key == x -> true | LeafC l when l.Key == x -> true | _ -> false
 
-            let result =
-                if count = 0 then
-                    Array.empty
-                else
-                    let arr = Array.zeroCreate<Leaf> count
-                    let mutable pos = 0
+    static member internal ValueToTagText = function | QString s -> s.GetString() | s -> s.ToString()
 
-                    for i = 0 to snapshot.Length - 1 do
-                        match snapshot.[i] with
-                        | LeafC l ->
-                            arr.[pos] <- l
-                            pos <- pos + 1
-                        | _ -> ()
+    static member internal TryFindTag (x: string) (leaves: Leaf array) =
+        let mutable i = 0
+        let mutable res = None
+        while res.IsNone && i < leaves.Length do
+            let l = leaves.[i]
+            if l.Key == x then res <- Some l.Value
+            i <- i + 1
+        res
 
-                    arr
+    static member internal TryFindChild (x: string) (nodes: Node array) =
+        let mutable i = 0
+        let mutable res = None
+        while res.IsNone && i < nodes.Length do
+            let c = nodes.[i]
+            if c.Key == x then res <- Some c
+            i <- i + 1
+        res
 
-            _leaves <- result
-            result
+    static member internal FilterLeafs (x: string) (leaves: Leaf array) =
+        leaves |> Array.filter (fun l -> l.Key == x) |> Array.toSeq
+
+    static member internal FilterTagsArray (x: string) (leaves: Leaf array) =
+        leaves |> Array.choose (fun l -> if l.Key == x then Some l.Value else None)
+
+    static member internal FilterChilds (x: string) (nodes: Node array) =
+        nodes |> Array.filter (fun c -> c.Key == x) |> Array.toSeq
+
+    static member internal RawChildren (all: Child array) : Statement list =
+        let children = ResizeArray<Statement>(all.Length)
+        for i = 0 to all.Length - 1 do
+            match all.[i] with
+            | CommentC c -> children.Add(CommentStatement c)
+            | NodeC n -> children.Add(n.ToRaw)
+            | LeafValueC lv -> children.Add(lv.ToRaw)
+            | LeafC l -> children.Add(l.ToRaw)
+            | ValueClauseC vc ->
+                for k in vc.Keys do children.Add(Value(range.Zero, Value.String k))
+                children.Add(Value(vc.Position, Value.Clause vc.ToRaw))
+        List.ofSeq children
 
     new() = ValueClause([||], range.Zero)
 
@@ -253,11 +280,11 @@ and [<Sealed>] ValueClause(keys: Value[], pos: range) =
             all <- (value |> List.toArray)
             reset ()
 
-    member _.Nodes : seq<Node> = nodes ()
+    member _.Nodes = nodes ()
 
     member _.Children = nodes () |> Array.toList
 
-    member _.Leaves : seq<Leaf> = leaves ()
+    member _.Leaves = leaves ()
 
     member _.Values = leaves () |> Array.toList
 
@@ -294,90 +321,30 @@ and [<Sealed>] ValueClause(keys: Value[], pos: range) =
                 | _ -> ()
         }
 
-    member this.Has x = all |> (Seq.exists (bothFind x))
-
-    member _.Tag x =
-        leaves ()
-        |> Array.tryPick (function
-            | l when l.Key == x -> Some l.Value
-            | _ -> None)
-
-    member _.Leafs x =
-        leaves ()
-        |> Array.choose (function
-            | l when l.Key == x -> Some l
-            | _ -> None)
-        |> Array.toSeq
-
-    member _.Tags x =
-        leaves ()
-        |> Array.choose (function
-            | l when l.Key == x -> Some l.Value
-            | _ -> None)
-        |> Array.toSeq
-
-    member this.TagText x =
-        this.Tag x
-        |> function
-            | Some(QString s) -> s.GetString()
-            | Some s -> s.ToString()
-            | None -> ""
-
-    member this.TagsText x =
-        this.Tags x
-        |> Seq.map (function
-            | QString s -> s.GetString()
-            | s -> s.ToString())
-
+    member this.Has x = all |> Array.exists (ValueClause.BothFind x)
+    member _.Tag x = ValueClause.TryFindTag x (leaves ())
+    member _.Leafs x = ValueClause.FilterLeafs x (leaves ())
+    member _.Tags x = ValueClause.FilterTagsArray x (leaves ()) |> Array.toSeq
+    member this.TagText x = this.Tag x |> Option.map ValueClause.ValueToTagText |> Option.defaultValue ""
+    member this.TagsText x = this.Tags x |> Seq.map ValueClause.ValueToTagText
     member this.SetTag x v =
-        this.All <- this.AllChildren |> List.ofSeq |> List.replaceOrAdd (bothFind x) (fun _ -> v) v
-
-    member this.Child x =
-        this.Nodes
-        |> Seq.tryPick (function
-            | c when c.Key == x -> Some c
-            | _ -> None)
-
-    member this.Childs x =
-        this.Nodes
-        |> Seq.choose (function
-            | c when c.Key == x -> Some c
-            | _ -> None)
+        this.All <- this.AllChildren |> List.ofSeq |> List.replaceOrAdd (ValueClause.BothFind x) (fun _ -> v) v
+    member this.Child x = ValueClause.TryFindChild x (nodes ())
+    member this.Childs x = ValueClause.FilterChilds x (nodes ())
 
     member this.FirstKey =
-        if _keys.Length > 0 then
-            Some(StringResource.stringManager.GetStringForID _keys.[0].normal)
-        else
-            None
+        if _keys.Length > 0 then Some(StringResource.stringManager.GetStringForID _keys.[0].normal) else None
 
     member this.FirstKeyId = if _keys.Length > 0 then Some _keys.[0] else None
 
     member this.SecondKey =
-        if _keys.Length > 0 then
-            Some(StringResource.stringManager.GetStringForID _keys.[1].normal)
-        else
-            None
-
-    member _.Keys = _keys
+        if _keys.Length > 1 then Some(StringResource.stringManager.GetStringForID _keys.[1].normal) else None
 
     member _.Keys
-        with set value = _keys <- value
+        with get () = _keys
+        and set value = _keys <- value
 
-    member this.ToRaw: Statement list =
-        let children = ResizeArray<Statement>(all.Length)
-
-        for child in this.AllArray do
-            match child with
-            | CommentC c -> children.Add(CommentStatement c)
-            | NodeC n -> children.Add(n.ToRaw)
-            | LeafValueC lv -> children.Add(lv.ToRaw)
-            | LeafC l -> children.Add(l.ToRaw)
-            | ValueClauseC vc ->
-                let keys = vc.Keys |> Array.map (fun k -> Value(range.Zero, Value.String(k)))
-                children.AddRange(keys)
-                children.Add(Value(vc.Position, Value.Clause vc.ToRaw))
-
-        children |> List.ofSeq
+    member this.ToRaw: Statement list = ValueClause.RawChildren this.AllArray
 
     static member Create() = ValueClause()
 
@@ -406,13 +373,7 @@ and [<Sealed>] ValueClause(keys: Value[], pos: range) =
         member this.Tag x = this.Tag x
 
 
-and [<Sealed>] Node(key: string, pos: range) =
-    let bothFind (x: string) =
-        function
-        | NodeC n when n.Key == x -> true
-        | LeafC l when l.Key == x -> true
-        | _ -> false
-
+and [<Sealed>] Node private (keyId: StringTokens, pos: range) =
     let bothFindId (x: StringLowerToken) =
         function
         | NodeC n when n.KeyId.lower = x -> true
@@ -423,82 +384,24 @@ and [<Sealed>] Node(key: string, pos: range) =
     let mutable _leaves: Leaf array | null = null
     let mutable _nodes: Node array | null = null
 
-    let reset () =
-        _leaves <- null
-        _nodes <- null
-
+    let reset () = _leaves <- null; _nodes <- null
     let nodes () =
         let cached = _nodes
-
-        if not (isNull cached) then
-            cached
-        else
-            let snapshot = all
-            let mutable count = 0
-
-            for i = 0 to snapshot.Length - 1 do
-                match snapshot.[i] with
-                | NodeC _ -> count <- count + 1
-                | _ -> ()
-
-            let result =
-                if count = 0 then
-                    Array.empty
-                else
-                    let arr = Array.zeroCreate<Node> count
-                    let mutable pos = 0
-
-                    for i = 0 to snapshot.Length - 1 do
-                        match snapshot.[i] with
-                        | NodeC n ->
-                            arr.[pos] <- n
-                            pos <- pos + 1
-                        | _ -> ()
-
-                    arr
-
-            _nodes <- result
-            result
-
+        if not (isNull cached) then cached else let r = ValueClause.ExtractNodes all in _nodes <- r; r
     let leaves () =
         let cached = _leaves
+        if not (isNull cached) then cached else let r = ValueClause.ExtractLeaves all in _leaves <- r; r
 
-        if not (isNull cached) then
-            cached
-        else
-            let snapshot = all
-            let mutable count = 0
+    new(key: string, pos: range) = Node(StringResource.stringManager.InternIdentifierToken(key), pos)
+    new(key: string) = Node(StringResource.stringManager.InternIdentifierToken(key), range.Zero)
+    static member internal CreateWithKeyId(keyId: StringTokens, pos: range) = Node(keyId, pos)
 
-            for i = 0 to snapshot.Length - 1 do
-                match snapshot.[i] with
-                | LeafC _ -> count <- count + 1
-                | _ -> ()
-
-            let result =
-                if count = 0 then
-                    Array.empty
-                else
-                    let arr = Array.zeroCreate<Leaf> count
-                    let mutable pos = 0
-
-                    for i = 0 to snapshot.Length - 1 do
-                        match snapshot.[i] with
-                        | LeafC l ->
-                            arr.[pos] <- l
-                            pos <- pos + 1
-                        | _ -> ()
-
-                    arr
-
-            _leaves <- result
-            result
-
-    new(key: string) = Node(key, range.Zero)
-
-    member val KeyId: StringTokens = StringResource.stringManager.InternIdentifierToken(key) with get, set
+    member val KeyId: StringTokens = keyId with get, set
 
     member this.Key
-        with get () = StringResource.stringManager.GetStringForID(this.KeyId.normal).Trim quoteChar
+        with get () =
+            let s = StringResource.stringManager.GetStringForID(this.KeyId.normal)
+            if s.Length > 0 && (s.[0] = '"' || s.[s.Length - 1] = '"') then s.Trim quoteChar else s
         and set value = this.KeyId <- StringResource.stringManager.InternIdentifierToken(value)
 
     member val Position = pos
@@ -550,11 +453,11 @@ and [<Sealed>] Node(key: string, pos: range) =
             all <- (value |> List.toArray)
             reset ()
 
-    member _.Nodes : seq<Node> = nodes ()
+    member _.Nodes = nodes ()
 
     member _.Children = nodes () |> Array.toList
 
-    member _.Leaves : seq<Leaf> = leaves ()
+    member _.Leaves = leaves ()
 
     member _.Values = leaves () |> Array.toList
 
@@ -591,80 +494,30 @@ and [<Sealed>] Node(key: string, pos: range) =
                 | _ -> ()
         }
 
-    member this.Has x = all |> (Array.exists (bothFind x))
+    member this.Has x = all |> Array.exists (ValueClause.BothFind x)
     member this.HasById x = all |> (Array.exists (bothFindId x))
-
-    member _.Tag x =
-        leaves ()
-        |> Array.tryPick (function
-            | l when l.Key == x -> Some l.Value
-            | _ -> None)
+    member _.Tag x = ValueClause.TryFindTag x (leaves ())
 
     member _.TagById x =
-        leaves ()
-        |> Array.tryPick (function
-            | l when l.KeyId.lower = x -> Some l.ValueId
-            | _ -> None)
+        let ls = leaves ()
+        let mutable i = 0
+        let mutable res = None
+        while res.IsNone && i < ls.Length do
+            let l = ls.[i]
+            if l.KeyId.lower = x then res <- Some l.ValueId
+            i <- i + 1
+        res
 
-    member _.Leafs x =
-        leaves ()
-        |> Array.choose (function
-            | l when l.Key == x -> Some l
-            | _ -> None)
-        |> Array.toSeq
-
-    member _.LeafsById x =
-        leaves () |> Array.filter (fun l -> l.KeyId.lower = x) |> Array.toSeq
-
-    member _.Tags x =
-        leaves ()
-        |> Array.choose (function
-            | l when l.Key == x -> Some l.Value
-            | _ -> None)
-
-    member this.TagText x =
-        this.Tag x
-        |> function
-            | Some(QString s) -> s.GetString()
-            | Some s -> s.ToString()
-            | None -> ""
-
-    member this.TagsText(leafKey: string) : string array =
-        this.Tags leafKey
-        |> Array.map (function
-            | QString s -> s.GetString()
-            | s -> s.ToString())
-
-    member this.SetTag x v =
-        this.All <- this.All |> List.replaceOrAdd (bothFind x) (fun _ -> v) v
-
-    member this.Child x =
-        this.Nodes
-        |> Seq.tryPick (function
-            | c when c.Key == x -> Some c
-            | _ -> None)
-
-    member this.Childs x =
-        this.Nodes
-        |> Seq.choose (function
-            | c when c.Key == x -> Some c
-            | _ -> None)
-
+    member _.Leafs x = ValueClause.FilterLeafs x (leaves ())
+    member _.LeafsById x = leaves () |> Array.filter (fun l -> l.KeyId.lower = x) |> Array.toSeq
+    member _.Tags x = ValueClause.FilterTagsArray x (leaves ())
+    member this.TagText x = this.Tag x |> Option.map ValueClause.ValueToTagText |> Option.defaultValue ""
+    member this.TagsText(leafKey: string) : string array = this.Tags leafKey |> Array.map ValueClause.ValueToTagText
+    member this.SetTag x v = this.All <- this.All |> List.replaceOrAdd (ValueClause.BothFind x) (fun _ -> v) v
+    member this.Child x = ValueClause.TryFindChild x (nodes ())
+    member this.Childs x = ValueClause.FilterChilds x (nodes ())
     member this.ToRaw: Statement =
-        let children = ResizeArray<Statement>(all.Length)
-
-        for child in this.AllArray do
-            match child with
-            | CommentC c -> children.Add(CommentStatement c)
-            | NodeC n -> children.Add(n.ToRaw)
-            | LeafValueC lv -> children.Add(lv.ToRaw)
-            | LeafC l -> children.Add(l.ToRaw)
-            | ValueClauseC vc ->
-                let keys = vc.Keys |> Array.map (fun k -> Value(range.Zero, Value.String(k)))
-                children.AddRange(keys)
-                children.Add(Value(vc.Position, Value.Clause vc.ToRaw))
-
-        KeyValue(PosKeyValue(this.Position, KeyValueItem(Key this.Key, Clause(List.ofSeq children), Operator.Equals)))
+        KeyValue(PosKeyValue(this.Position, KeyValueItem(Key this.Key, Clause(ValueClause.RawChildren this.AllArray), Operator.Equals)))
 
     static member Create key = Node(key)
 
@@ -787,20 +640,23 @@ module ProcessCore =
     let processNodeBasic = BaseProcess().ProcessNode()
 
     let rec foldNode fNode acc (node: Node) : 'r =
-        let recurse = foldNode fNode
-        let newAcc = fNode acc node
-        node.Children |> Seq.fold recurse newAcc
+        let mutable state = fNode acc node
+        let children = node.Nodes
+        for i = 0 to children.Length - 1 do
+            state <- foldNode fNode state children.[i]
+        state
 
     let foldNode2 fNode fCombine acc (node: Node) =
-        let rec loop nodes cont =
-            match nodes with
-            | x: Node :: tail ->
-                loop x.Children (fun accChildren ->
+        let rec loop (nodes: Node array) (idx: int) cont =
+            if idx < nodes.Length then
+                let x = nodes.[idx]
+                loop x.Nodes 0 (fun accChildren ->
                     let resNode = fNode x accChildren
-                    loop tail (fun accTail -> cont (fCombine resNode accTail)))
-            | [] -> cont acc
+                    loop nodes (idx + 1) (fun accTail -> cont (fCombine resNode accTail)))
+            else
+                cont acc
 
-        loop [ node ] id
+        loop [| node |] 0 id
 
     let foldClause2 fNode fCombine acc (node: IClause) =
         let rec loop nodes cont =
@@ -815,19 +671,13 @@ module ProcessCore =
 
     let foldNode7 fNode (node: Node) =
         let rec loop acc (node: Node) =
-            let resNode = fNode node acc
-            node.Nodes |> Seq.fold loop resNode
+            let mutable state = fNode node acc
+            let children = node.Nodes
+            for i = 0 to children.Length - 1 do
+                state <- loop state children.[i]
+            state
 
         loop [] node
-
-    let foldNode8 fNode fCombine acc (node: Node) =
-        let rec loop acc nodes =
-            match nodes with
-            | (x: Node) ->
-                let resNode = fNode x acc
-                x.Children |> List.map (loop resNode) |> fCombine
-
-        loop acc node
 
     let rec foldNodeWithState fNode acc (node: Node) =
         let recurse = foldNodeWithState fNode

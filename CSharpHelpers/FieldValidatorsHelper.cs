@@ -13,23 +13,79 @@ public static partial class FieldValidatorsHelper
     [GeneratedRegex("<([^>]*)>")]
     public static partial Regex StlNameFormatRegex();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static char NormalizePathChar(char c)
+    {
+        if (c == '\\')
+        {
+            return '/';
+        }
+
+        if ((uint)(c - 'A') <= ('Z' - 'A'))
+        {
+            return (char)(c + 32);
+        }
+
+        return c < '\u0080' ? c : char.ToLowerInvariant(c);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool PathEqualsIgnoreCase(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+    {
+        if (a.Length != b.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < a.Length; i++)
+        {
+            char ca = a[i];
+            char cb = b[i];
+            if (ca != cb && NormalizePathChar(ca) != NormalizePathChar(cb))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool PathStartsWithIgnoreCase(ReadOnlySpan<char> value, ReadOnlySpan<char> prefix)
+    {
+        if (value.Length < prefix.Length)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            char cv = value[i];
+            char cp = prefix[i];
+            if (cv != cp && NormalizePathChar(cv) != NormalizePathChar(cp))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     public static bool CheckPathDir(PathOptions pathOptions, string fullPath)
     {
         var span = fullPath.AsSpan();
-        var dirSpan = Path.GetDirectoryName(span);
-        if (dirSpan.Contains('\\'))
+        int lastSep = span.LastIndexOfAny('/', '\\');
+        if (lastSep < 0)
         {
-            // to prevent stack overflow, chosen a relatively conservative array size.
-            const int maxStackSize = 256;
-            Span<char> directory =
-                dirSpan.Length > maxStackSize
-                    ? new char[dirSpan.Length]
-                    : stackalloc char[dirSpan.Length];
-            dirSpan.Replace(directory, '\\', '/');
-            return CheckPathDir(pathOptions, directory, Path.GetFileName(span));
+            return CheckPathDir(pathOptions, ReadOnlySpan<char>.Empty, span);
         }
 
-        return CheckPathDir(pathOptions, dirSpan, Path.GetFileName(span));
+        if (lastSep == 0 || (lastSep == 2 && span[1] == ':'))
+        {
+            return CheckPathDir(pathOptions, Path.GetDirectoryName(span), Path.GetFileName(span));
+        }
+
+        return CheckPathDir(pathOptions, span[..lastSep], span[(lastSep + 1)..]);
     }
 
     public static bool CheckPathDir(
@@ -55,12 +111,12 @@ public static partial class FieldValidatorsHelper
             return false;
         }
 
+        var paths = pathOptions.paths;
         if (pathOptions.pathStrict)
         {
-            foreach (string path in pathOptions.paths)
+            for (int i = 0; i < paths.Length; i++)
             {
-                var pSpan = path.Contains('\\') ? path.Replace('\\', '/').AsSpan() : path.AsSpan();
-                if (pSpan.Equals(directory, StringComparison.OrdinalIgnoreCase))
+                if (PathEqualsIgnoreCase(paths[i].AsSpan(), directory))
                 {
                     return true;
                 }
@@ -68,10 +124,9 @@ public static partial class FieldValidatorsHelper
         }
         else
         {
-            foreach (string path in pathOptions.paths)
+            for (int i = 0; i < paths.Length; i++)
             {
-                var pSpan = path.Contains('\\') ? path.Replace('\\', '/').AsSpan() : path.AsSpan();
-                if (directory.StartsWith(pSpan, StringComparison.OrdinalIgnoreCase))
+                if (PathStartsWithIgnoreCase(directory, paths[i].AsSpan()))
                 {
                     return true;
                 }
@@ -164,15 +219,42 @@ public static partial class FieldValidatorsHelper
     {
         file = string.Empty;
         var lookup = files.GetAlternateLookup<ReadOnlySpan<char>>();
+        var trimmed = key.AsSpan().Trim('\"');
+
+        // Zero-allocation fast path when no prefix rewrite is needed and path uses single '/'.
+        if (
+            prefix is null
+            && !trimmed.Contains('\\')
+            && trimmed.IndexOf("//".AsSpan(), StringComparison.Ordinal) < 0
+            && (extension is null || trimmed.EndsWith(extension.Value.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            && lookup.Contains(trimmed)
+        )
+        {
+            return true;
+        }
+
         using var sb = ZString.CreateStringBuilder();
-        sb.Append(key.AsSpan().Trim('\"'));
-        sb.Replace('\\', '/');
-        sb.Replace("//", "/");
+        sb.Append(trimmed);
+        if (trimmed.Contains('\\'))
+        {
+            sb.Replace('\\', '/');
+        }
+        if (sb.AsSpan().IndexOf("//".AsSpan(), StringComparison.Ordinal) >= 0)
+        {
+            sb.Replace("//", "/");
+        }
+
+        var hasAltExt =
+            sb.AsSpan().IndexOf(".lua".AsSpan(), StringComparison.Ordinal) >= 0
+            || sb.AsSpan().IndexOf(".tga".AsSpan(), StringComparison.Ordinal) >= 0;
 
         using var sb2 = ZString.CreateStringBuilder();
-        sb2.Append(sb.AsSpan());
-        sb2.Replace(".lua", ".shader");
-        sb2.Replace(".tga", ".dds");
+        if (hasAltExt)
+        {
+            sb2.Append(sb.AsSpan());
+            sb2.Replace(".lua", ".shader");
+            sb2.Replace(".tga", ".dds");
+        }
 
         if (extension is not null)
         {
@@ -181,13 +263,13 @@ public static partial class FieldValidatorsHelper
             {
                 sb.Append(extensionSpan);
             }
-            if (!sb2.AsSpan().EndsWith(extensionSpan, StringComparison.OrdinalIgnoreCase))
+            if (hasAltExt && !sb2.AsSpan().EndsWith(extensionSpan, StringComparison.OrdinalIgnoreCase))
             {
                 sb2.Append(extensionSpan);
             }
         }
 
-        bool isValid = lookup.Contains(sb.AsSpan()) || lookup.Contains(sb2.AsSpan());
+        bool isValid = lookup.Contains(sb.AsSpan()) || (hasAltExt && lookup.Contains(sb2.AsSpan()));
         if (prefix is null)
         {
             if (!isValid && generateErrorMessage)
@@ -197,24 +279,24 @@ public static partial class FieldValidatorsHelper
             return isValid;
         }
 
-        var normalizedPrefix = prefix.Value.Replace('\\', '/');
+        var normalizedPrefix = prefix.Value.Contains('\\') ? prefix.Value.Replace('\\', '/') : prefix.Value;
         bool insertedPrefix = false;
         if (!sb.AsSpan().StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
         {
             sb.Insert(0, normalizedPrefix);
             insertedPrefix = true;
         }
-        if (!sb2.AsSpan().StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
+        if (hasAltExt && !sb2.AsSpan().StartsWith(normalizedPrefix, StringComparison.OrdinalIgnoreCase))
         {
             sb2.Insert(0, normalizedPrefix);
         }
-        isValid = lookup.Contains(sb.AsSpan()) || lookup.Contains(sb2.AsSpan());
+        isValid = lookup.Contains(sb.AsSpan()) || (hasAltExt && lookup.Contains(sb2.AsSpan()));
 
         if (
             !isValid
             && extension is not null
             && extension.Value.Equals(".txt", StringComparison.OrdinalIgnoreCase)
-            && prefix.Value.Replace('\\', '/').Equals(
+            && normalizedPrefix.Equals(
                 "common/inline_scripts/",
                 StringComparison.OrdinalIgnoreCase
             )

@@ -750,4 +750,400 @@ let bugDerivedPropertyTests =
                 Expect.equal snap.globalVarValues rebuilt.globalVarValues $"step {step} globalVarValues diverged after editing {fp}"
                 Expect.equal snap.fileLocalVariables rebuilt.fileLocalVariables $"step {step} fileLocalVariables diverged"
         }
+
+        test "[Perf-Eq] ParameterSubstitution.replace matches legacy Regex with and without defaults" {
+            let r = System.Random(0x50415241)
+            let rxWithDef = System.Text.RegularExpressions.Regex(@"\$([^$|]+)(?:\|([^$]*))?\$")
+            let rxNoDef = System.Text.RegularExpressions.Regex(@"\$([^$|]+)\$")
+            let alphabet = [| "$"; "|"; "A"; "B"; "foo"; "bar"; "1"; "_"; " "; "\n"; "x" |]
+
+            for trial in 1 .. 500 do
+                let dict = Dictionary<string, string>(StringComparer.Ordinal)
+                if r.Next(2) = 0 then dict.["A"] <- "valA"
+                if r.Next(2) = 0 then dict.["B"] <- ""
+                if r.Next(2) = 0 then dict.["foo"] <- "$BAR$"
+                if r.Next(2) = 0 then dict.["bar"] <- "123|456"
+                let len = r.Next(0, 22)
+                let sb = System.Text.StringBuilder()
+                for _ in 1 .. len do
+                    sb.Append(alphabet.[r.Next(alphabet.Length)]) |> ignore
+                let text = sb.ToString()
+
+                let expectedWithDef =
+                    rxWithDef.Replace(text, fun m ->
+                        match dict.TryGetValue(m.Groups.[1].Value) with
+                        | true, v -> v
+                        | false, _ when m.Groups.[2].Success -> m.Groups.[2].Value
+                        | false, _ -> m.Value)
+                let actualWithDef = ParameterSubstitution.replace dict true text
+                Expect.equal actualWithDef expectedWithDef $"trial {trial} withDef mismatch for [%s{text}]"
+
+                let expectedNoDef =
+                    rxNoDef.Replace(text, fun m ->
+                        match dict.TryGetValue(m.Groups.[1].Value) with
+                        | true, v -> v
+                        | false, _ -> m.Value)
+                let actualNoDef = ParameterSubstitution.replace dict false text
+                Expect.equal actualNoDef expectedNoDef $"trial {trial} noDef mismatch for [%s{text}]"
+        }
+
+        test "[Perf-Eq] CKParser.parseString fast scanner matches FParsec AST and exact ranges" {
+            let r = System.Random(0x434B5052)
+            let ops = [| "="; "=="; "!="; "<="; ">="; "?="; "? ="; "<"; ">" |]
+            let keys = [| "id"; "limit"; "owner"; "rgb_color"; "hsv_flag"; "@var_1"; "event_target:foo"; "\"quoted_key\""; "\" spaced\"" |]
+            let eols = [| "\n"; "\r\n"; "\r" |]
+
+            let rec genVal (depth: int) : string =
+                let kind = r.Next(if depth >= 3 then 10 else 12)
+                match kind with
+                | 0 -> "yes"
+                | 1 -> "no"
+                | 2 -> "yesterday"
+                | 3 -> "00042"
+                | 4 -> string (r.Next(-99999, 99999))
+                | 5 -> $"{r.Next(-50, 50)}.{r.Next(0, 999)}"
+                | 6 -> "some_ident_123"
+                | 7 -> "\"hello \\\"world\\\" \\\\ path\""
+                | 8 -> "@[ 1 + $X$ * 2 ]"
+                | 9 ->
+                    match r.Next(4) with
+                    | 0 -> $"rgb {{ {r.Next(256)} {r.Next(256)} {r.Next(256)} }}"
+                    | 1 -> $"RGB {{ 1 2 3 4 }}"
+                    | 2 -> "hsv { 0.1 0.5 0.9 }"
+                    | _ -> "hsv 360 { 0.2 0.4 0.6 0.8 }"
+                | 10 -> "{ " + genStmts (depth + 1) (r.Next(0, 4)) + " }"
+                | _ -> "foo/bar,baz"
+
+            and genStmts (depth: int) (count: int) : string =
+                let sb = System.Text.StringBuilder()
+                for _ in 1 .. count do
+                    let eol = eols.[r.Next(eols.Length)]
+                    match r.Next(6) with
+                    | 0 -> sb.Append("# comment ").Append(r.Next(100)).Append(eol) |> ignore
+                    | 1 -> sb.Append(genVal depth).Append(if r.Next(2) = 0 then " " else eol) |> ignore
+                    | _ ->
+                        let k = keys.[r.Next(keys.Length)]
+                        let op = ops.[r.Next(ops.Length)]
+                        let v = genVal depth
+                        sb.Append(k).Append(" ").Append(op).Append(" ").Append(v).Append(eol) |> ignore
+                sb.ToString()
+
+            let rec rangesEq (r1: CWTools.Utilities.Position.range) (r2: CWTools.Utilities.Position.range) =
+                r1.FileIndex = r2.FileIndex
+                && r1.StartLine = r2.StartLine
+                && r1.StartColumn = r2.StartColumn
+                && r1.EndLine = r2.EndLine
+                && r1.EndColumn = r2.EndColumn
+
+            let rec valEq (v1: Value) (v2: Value) =
+                match v1, v2 with
+                | Value.String a, Value.String b -> a = b
+                | Value.QString a, Value.QString b -> a = b
+                | Value.Int a, Value.Int b -> a = b
+                | Value.Float a, Value.Float b -> a = b
+                | Value.Bool a, Value.Bool b -> a = b
+                | Value.Clause a, Value.Clause b -> stmtsEq a b
+                | _ -> false
+
+            and stmtEq (s1: Statement) (s2: Statement) =
+                match s1, s2 with
+                | CommentStatement c1, CommentStatement c2 -> c1.Comment = c2.Comment && rangesEq c1.Position c2.Position
+                | Value(r1, v1), Value(r2, v2) -> rangesEq r1 r2 && valEq v1 v2
+                | KeyValue(PosKeyValue(r1, KeyValueItem(k1, v1, o1))), KeyValue(PosKeyValue(r2, KeyValueItem(k2, v2, o2))) ->
+                    rangesEq r1 r2 && k1 = k2 && o1 = o2 && valEq v1 v2
+                | _ -> false
+
+            and stmtsEq (a: Statement list) (b: Statement list) =
+                a.Length = b.Length && List.forall2 stmtEq a b
+
+            let edgeCases =
+                [ ""
+                  "   \r\n\t  "
+                  "a < b"
+                  "a > b"
+                  "a = 1\nb < c"
+                  "k = { a < b c > d }"
+                  "k = -0\nk2 = -007\nk3 = 007\nk4 = 0"
+                  "k = 9223372036854775807\nk2 = -9223372036854775808"
+                  "k = 9999999999999999999999999"
+                  "k = 1e5\nk2 = 0x10\nk3 = 1.\nk4 = .5"
+                  "k = \"multi\nline\"\nk2 = \"multi\r\nline\""
+                  "\" leading\" = 1"
+                  "@[a = b]"
+                  "rgb_bad_val"
+                  "unclosed = { a = 1"
+                  "bad ! 1"
+                  "\uFEFFa = 1" ]
+
+            let mutable fastHits = 0
+            let checkDoc label (text: string) =
+                let fastRes = CKParser.tryParseStringFast text "pbt.txt"
+                if fastRes.IsSome then fastHits <- fastHits + 1
+                let actual = CKParser.parseString text "pbt.txt"
+                let expected = CKParser.parseStringFParsec text "pbt.txt"
+                match actual, expected with
+                | FParsec.CharParsers.Success(a, (), ap), FParsec.CharParsers.Success(e, (), ep) ->
+                    Expect.isTrue (stmtsEq a e) $"{label}: AST/range mismatch for:\n{text}\nfast={a}\nfparsec={e}"
+                    Expect.equal (ap.Line, ap.Column) (ep.Line, ep.Column) $"{label}: endPos mismatch for:\n{text}"
+                | FParsec.CharParsers.Failure(am, _, _), FParsec.CharParsers.Failure(em, _, _) ->
+                    Expect.equal am em $"{label}: Failure message mismatch"
+                | _ ->
+                    failtest $"{label}: Success/Failure diverged for:\n{text}\nactual={actual}\nexpected={expected}"
+
+            for idx, ec in List.indexed edgeCases do
+                checkDoc $"edge-{idx}" ec
+
+            for trial in 1 .. 500 do
+                let doc = genStmts 0 (r.Next(0, 8))
+                checkDoc $"trial-{trial}" doc
+
+            Expect.isGreaterThan fastHits 240 $"FastCKParser should handle mixed edge-case docs directly (got {fastHits})"
+
+            let stdKeys = [| "id"; "limit"; "owner"; "days"; "weight"; "rgb_color"; "@var_1"; "event_target:foo"; "\"quoted_key\"" |]
+            let stdOps = [| "="; "=="; "!="; "<="; ">="; "?=" |]
+            let mutable stdHits = 0
+            for trial in 1 .. 200 do
+                let sb = System.Text.StringBuilder()
+                for _ in 1 .. r.Next(1, 8) do
+                    let k = stdKeys.[r.Next(stdKeys.Length)]
+                    let op = stdOps.[r.Next(stdOps.Length)]
+                    let v = genVal 1
+                    sb.Append(k).Append(" ").Append(op).Append(" ").Append(v).Append("\n") |> ignore
+                let doc = sb.ToString()
+                if (CKParser.tryParseStringFast doc "std.txt").IsSome then stdHits <- stdHits + 1
+                checkDoc $"std-{trial}" doc
+            Expect.isGreaterThan stdHits 180 $"FastCKParser should hit >90%% on standard PDX docs (got {stdHits}/200)"
+        }
+
+        test "[INV-12b] YAMLLocalisationService.GetDesc matches last-wins ValueMap across duplicate keys" {
+            let r = System.Random(0x12B012B0)
+            let keyPool = [| "k_alpha"; "k_beta"; "k_gamma"; "k_delta"; "k_eps" |]
+            let valAlpha = "abcdefghijklmnopqrstuvwxyz0123456789 _-"
+            let randText () =
+                let n = r.Next(1, 14)
+                String.init n (fun _ -> string valAlpha.[r.Next(valAlpha.Length)])
+
+            for trial in 1 .. 150 do
+                let sb = System.Text.StringBuilder("l_english:\n")
+                let expected = Dictionary<string, string>(StringComparer.Ordinal)
+                let count = r.Next(2, 18)
+                for _ in 1 .. count do
+                    let k = keyPool.[r.Next(keyPool.Length)]
+                    let v = $"\"{randText ()}\""
+                    sb.Append(" ").Append(k).Append(":").Append(r.Next(0, 3)).Append(" ").Append(v).Append("\n") |> ignore
+                    expected.[k] <- v
+                let svc = CWTools.Localisation.STL.STLLocalisationService([ ("test_l_english.yml", sb.ToString()) ])
+                let api = (svc :> ILocalisationAPICreator).Api(Lang.STL STLLang.English)
+                for kv in expected do
+                    let fromDesc = api.GetDesc kv.Key
+                    let fromMap = api.ValueMap.TryFind kv.Key |> Option.map (fun e -> e.desc)
+                    Expect.equal (Some fromDesc) fromMap $"trial {trial}: GetDesc diverged from ValueMap for {kv.Key}"
+                    Expect.equal fromDesc kv.Value $"trial {trial}: GetDesc was not last-wins for {kv.Key}"
+        }
+
+        test "[INV-15a] PdxShaderProject.cleanDslText preserves exact length, newlines, and clears nested [[...]] blocks" {
+            let r = System.Random(0x15A015A0)
+            let tokens = [| "float x = a[0];"; "arr[i + b[1]] = 2;"; "\"str ]] inside\";"; "// ]] comment"; "/* ]] */"; "code_ident" |]
+            for trial in 1 .. 150 do
+                let bodyCount = r.Next(1, 6)
+                let innerLines =
+                    [ for _ in 1 .. bodyCount -> tokens.[r.Next(tokens.Length)] ]
+                    |> String.concat "\n"
+                let src = $"Effect MyFx\n{{\n\tCode\n\t[[\n{innerLines}\n\t]]\n\tAfter = yes\n}}\n"
+                let cleaned = PdxShaderProject.cleanDslText src
+                Expect.equal cleaned.Length src.Length $"trial {trial}: length must be strictly preserved"
+                for i = 0 to src.Length - 1 do
+                    if src.[i] = '\n' || src.[i] = '\r' then
+                        Expect.equal cleaned.[i] src.[i] $"trial {trial}: newline at offset {i} must stay intact"
+                Expect.isTrue (cleaned.Contains("Effect MyFx")) $"trial {trial}: outer prefix kept"
+                Expect.isTrue (cleaned.Contains("After = yes")) $"trial {trial}: outer suffix after nested brackets kept"
+                Expect.isFalse (cleaned.Contains("code_ident")) $"trial {trial}: inner HLSL body cleared"
+        }
+
+        test "[INV-15b] PdxShaderSyntax.lex treats LF and CRLF backslash line continuations equivalently" {
+            let r = System.Random(0x15B015B0)
+            let parts = [| "ALPHA"; "BETA_1"; "(1 + 2)"; "foo(x)"; "BAR" |]
+            for trial in 1 .. 150 do
+                let n = r.Next(2, 5)
+                let chosen = [ for _ in 1 .. n -> parts.[r.Next(parts.Length)] ]
+                let bodyLf = chosen |> String.concat " \\\n    "
+                let bodyCrlf = chosen |> String.concat " \\\r\n    "
+                let srcLf = $"#define M {bodyLf}\nEffect E {{ Value = 1 }}\n"
+                let srcCrlf = $"#define M {bodyCrlf}\r\nEffect E {{ Value = 1 }}\r\n"
+                let toksLf, diagLf = PdxShaderSyntax.lex srcLf
+                let toksCrlf, diagCrlf = PdxShaderSyntax.lex srcCrlf
+                Expect.equal diagCrlf.Length diagLf.Length $"trial {trial}: diagnostic count differs"
+                let kindsLf = toksLf |> Array.map (fun t -> t.kind)
+                let kindsCrlf = toksCrlf |> Array.map (fun t -> t.kind)
+                Expect.equal kindsCrlf kindsLf $"trial {trial}: token kinds diverge between LF and CRLF continuation"
+                let normText (s: string) = s.Replace("\r\n", "\n")
+                Expect.equal (toksCrlf |> Array.map (fun t -> normText t.text)) (toksLf |> Array.map (fun t -> normText t.text)) $"trial {trial}: normalized token text differs"
+        }
+
+        test "[INV-16b] PdxShaderPreprocessor defined(X) == / != integer literals match C/HLSL truth table" {
+            let ops = [| "=="; "!=" |]
+            let lits = [| 0; 1; 2; 42 |]
+            let macroStates : (string option) array = [| None; Some "0"; Some "1"; Some "2" |]
+            for op in ops do
+                for lit in lits do
+                    for swap in [ false; true ] do
+                        let expr = if swap then $"{lit} {op} defined(FOO)" else $"defined(FOO) {op} {lit}"
+                        let cond = PdxShaderPreprocessor.parseCondition expr
+                        for st in macroStates do
+                            let env : PdxShaderPreprocessor.MacroEnvironment =
+                                match st with
+                                | None -> { defined = Set.empty; values = Map.empty }
+                                | Some v -> { defined = Set.singleton "FOO"; values = Map.ofList [ "FOO", v ] }
+                            let isDef = if st.IsSome then 1 else 0
+                            let expected =
+                                let b = if op = "==" then isDef = lit else isDef <> lit
+                                if b then ConditionTrue else ConditionFalse
+                            let actual = PdxShaderPreprocessor.evaluate env cond
+                            Expect.equal actual expected $"expr='{expr}', macro={st}, cond={cond}"
+            // Negative integer literal degrades conservatively to UnknownCondition (tokenizer only scans unsigned digits)
+            let negCond = PdxShaderPreprocessor.parseCondition "defined(FOO) == -1"
+            Expect.equal (PdxShaderPreprocessor.evaluate { defined = Set.empty; values = Map.empty } negCond) ConditionUnknown "negative literal stays conservative"
+        }
+
+        test "[INV-21b] Length-prefixed canonical parameter encoding is uniquely decodable under delimiter injection" {
+            let encode (ps: (string * string) list) =
+                let arr = Array.ofList ps
+                for i = 1 to arr.Length - 1 do
+                    let cur = arr.[i]
+                    let mutable j = i - 1
+                    while j >= 0 && String.CompareOrdinal(fst arr.[j], fst cur) > 0 do
+                        arr.[j + 1] <- arr.[j]
+                        j <- j - 1
+                    arr.[j + 1] <- cur
+                let sb = System.Text.StringBuilder()
+                for k, v in arr do
+                    sb.Append(k.Length).Append(':').Append(k).Append(v.Length).Append(':').Append(v) |> ignore
+                sb.ToString()
+
+            let decode (s: string) =
+                let res = ResizeArray<string * string>()
+                let mutable i = 0
+                let readToken () =
+                    let colon = s.IndexOf(':', i)
+                    let len = Int32.Parse(s.Substring(i, colon - i), CultureInfo.InvariantCulture)
+                    let tok = s.Substring(colon + 1, len)
+                    i <- colon + 1 + len
+                    tok
+                while i < s.Length do
+                    let k = readToken ()
+                    let v = readToken ()
+                    res.Add(k, v)
+                List.ofSeq res
+
+            let r = System.Random(0x21B021B0)
+            let alpha = "AB01=;:|\\"
+            let randS () = String.init (r.Next(0, 10)) (fun _ -> string alpha.[r.Next(alpha.Length)])
+            // Direct regression witness from pre-fix INV-21
+            Expect.notEqual (encode [ ("A", "1;B=2") ]) (encode [ ("A", "1"); ("B", "2") ]) "delimiter injection must not collide"
+            for trial in 1 .. 300 do
+                let ps = [ for _ in 1 .. r.Next(0, 7) -> randS (), randS () ]
+                let sorted = ps |> List.sortBy fst
+                let enc = encode ps
+                Expect.equal (decode enc) sorted $"trial {trial}: encode/decode failed round-trip"
+        }
+
+        test "[INV-29] ValueClause.FirstKey and SecondKey never throw for 0..6 keys" {
+            let r = System.Random(0x00290029)
+            for n in 0 .. 6 do
+                let raw = [| for i in 1 .. n -> $"k_{i}_{r.Next(100)}" |]
+                let vals = raw |> Array.map (fun s -> Value.String(StringResource.stringManager.InternIdentifierToken s))
+                let vc = ValueClause(vals, range.Zero)
+                Expect.equal vc.Keys.Length n $"Keys.Length mismatch for n={n}"
+                Expect.equal vc.FirstKey (if n >= 1 then Some raw.[0] else None) $"FirstKey mismatch for n={n}"
+                Expect.equal vc.SecondKey (if n >= 2 then Some raw.[1] else None) $"SecondKey mismatch for n={n}"
+        }
+
+        test "[Perf-Eq] FieldValidatorsHelper.CheckPathDir is slash-invariant and case-insensitive" {
+            let r = System.Random(0xC4EC4D1B)
+            let segs = [| "common"; "events"; "GFX"; "interface"; "Buildings"; "sub_dir"; "test_01" |]
+            let exts = [| ".txt"; ".dds"; ".gui"; ".asset" |]
+            let flipCase (s: string) =
+                String.init s.Length (fun i ->
+                    let c = s.[i]
+                    string (if r.Next(2) = 0 then Char.ToUpperInvariant c else Char.ToLowerInvariant c))
+            for trial in 1 .. 400 do
+                let depth = r.Next(1, 5)
+                let dirParts = [| for _ in 1 .. depth -> segs.[r.Next(segs.Length)] |]
+                let file = segs.[r.Next(segs.Length)] + exts.[r.Next(exts.Length)]
+                let posix = (String.concat "/" dirParts) + "/" + file
+                let mixed =
+                    let sb = System.Text.StringBuilder()
+                    for p in dirParts do
+                        sb.Append(flipCase p).Append(if r.Next(2) = 0 then '\\' else '/') |> ignore
+                    sb.Append(flipCase file).ToString()
+                let optCount = r.Next(0, 3)
+                let rulePaths =
+                    [| for _ in 1 .. optCount ->
+                        let d = r.Next(1, depth + 1)
+                        "game/" + String.concat "/" (dirParts |> Array.take d) |]
+                let opts : Shared.PathOptions =
+                    { paths = rulePaths
+                      pathStrict = r.Next(2) = 0
+                      pathFile = if r.Next(3) = 0 then Some(flipCase file) else None
+                      pathExtension = if r.Next(3) = 0 then Some(flipCase exts.[r.Next(exts.Length)]) else None }
+                let a = CSharpHelpers.FieldValidatorsHelper.CheckPathDir(opts, posix)
+                let b = CSharpHelpers.FieldValidatorsHelper.CheckPathDir(opts, mixed)
+                Expect.equal b a $"trial {trial}: slash/case divergence for posix='{posix}' vs mixed='{mixed}'"
+        }
+
+        test "[Perf-Eq] ScriptedVariableResolution.isArithmeticExpr matches exact ordinal prefix semantics" {
+            let r = System.Random(0xA4174E01)
+            let alpha = "@[\\]abc012 _+-*/$"
+            Expect.isFalse (ScriptedVariableResolution.isArithmeticExpr "") "empty"
+            Expect.isFalse (ScriptedVariableResolution.isArithmeticExpr "@") "single @"
+            Expect.isTrue (ScriptedVariableResolution.isArithmeticExpr "@[1+2]") "standard"
+            Expect.isTrue (ScriptedVariableResolution.isArithmeticExpr @"@\[1+2]") "escaped"
+            for trial in 1 .. 300 do
+                let s = String.init (r.Next(0, 16)) (fun _ -> string alpha.[r.Next(alpha.Length)])
+                let expected = s.StartsWith("@[", StringComparison.Ordinal) || s.StartsWith(@"@\[", StringComparison.Ordinal)
+                Expect.equal (ScriptedVariableResolution.isArithmeticExpr s) expected $"trial {trial}: mismatch for '{s}'"
+        }
+
+        test "[Perf-Eq] ValidationCore.nextInvalidId generates unique non-empty ids under parallel contention" {
+            let threads = 8
+            let perThread = 2000
+            let results = Array.init threads (fun _ -> Array.zeroCreate<Guid> perThread)
+            System.Threading.Tasks.Parallel.For(0, threads, fun t ->
+                let bucket = results.[t]
+                for i = 0 to perThread - 1 do
+                    bucket.[i] <- ValidationCore.nextInvalidId ()) |> ignore
+            let seen = HashSet<Guid>(threads * perThread)
+            for bucket in results do
+                for id in bucket do
+                    Expect.notEqual id Guid.Empty "id must never be Guid.Empty"
+                    Expect.isTrue (seen.Add id) $"duplicate id generated: {id}"
+            Expect.equal seen.Count (threads * perThread) "all generated ids must be distinct"
+        }
+
+        test "[Perf-Eq] LowerStringSparseTrie membership and span lookup match case-insensitive HashSet oracle" {
+            let r = System.Random(0x741E5E70)
+            let alpha = "abcXYZ012_-"
+            let randKey () = String.init (r.Next(1, 12)) (fun _ -> string alpha.[r.Next(alpha.Length)])
+            for trial in 1 .. 60 do
+                let trie = LowerStringSparseTrie()
+                let oracle = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                let inserted = ResizeArray<string>()
+                for _ in 1 .. r.Next(1, 25) do
+                    let k = randKey ()
+                    trie.AddWithIDs k |> ignore
+                    oracle.Add k |> ignore
+                    inserted.Add k
+                Expect.isFalse (trie.Contains "") "empty string excluded"
+                Expect.isFalse (trie.Contains(ReadOnlySpan<char>.Empty)) "empty span excluded"
+                for k in inserted do
+                    let swapped = String.init k.Length (fun i -> string (if i % 2 = 0 then Char.ToUpperInvariant k.[i] else Char.ToLowerInvariant k.[i]))
+                    Expect.isTrue (trie.Contains swapped) $"trial {trial}: string Contains missed '{swapped}'"
+                    Expect.isTrue (trie.Contains(swapped.AsSpan())) $"trial {trial}: span Contains missed '{swapped}'"
+                    let prefix = swapped.AsSpan(0, max 1 (swapped.Length / 2))
+                    Expect.isNotNull (trie.FindFirstByPrefix prefix) $"trial {trial}: lazy trie prefix missed '{prefix.ToString()}'"
+                for _ in 1 .. 25 do
+                    let probe = randKey ()
+                    Expect.equal (trie.Contains probe) (oracle.Contains probe) $"trial {trial}: probe '{probe}' mismatch"
+                    Expect.equal (trie.Contains(probe.AsSpan())) (oracle.Contains probe) $"trial {trial}: span probe '{probe}' mismatch"
+        }
     ]

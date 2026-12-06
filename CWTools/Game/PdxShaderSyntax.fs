@@ -228,7 +228,10 @@ module PdxShaderSyntax =
 
                 while offset < text.Length && not terminated && not (isNewline text[offset]) do
                     if text[offset] = '\\' && offset + 1 < text.Length then
-                        offset <- offset + 2
+                        if text[offset + 1] = '\r' && offset + 2 < text.Length && text[offset + 2] = '\n' then
+                            offset <- offset + 3
+                        else
+                            offset <- offset + 2
                     elif text[offset] = quote then
                         offset <- offset + 1
                         terminated <- true

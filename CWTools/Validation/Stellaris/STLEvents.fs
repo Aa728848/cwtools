@@ -147,82 +147,126 @@ module STLEventValidation =
 
         node |> (foldNode2 fNode (@) []) |> Set.ofList
 
-    let addScriptedEffectTargets
-        (effects: ScriptedEffect list)
+    let private buildEffectsFirstByLower (effects: ScriptedEffect list) =
+        let d = System.Collections.Generic.Dictionary<int, ScriptedEffect>()
+        for eff in effects do
+            if not (d.ContainsKey eff.Name.lower) then
+                d.[eff.Name.lower] <- eff
+        d
+
+    let private addScriptedEffectTargetsWithDict
+        (effectsFirstByLower: System.Collections.Generic.Dictionary<int, ScriptedEffect>)
         (((eid, e), s, u, r, x): (string * Node) * Set<string> * Set<string> * string list * Set<string>)
         =
-        // Helper to extract params from a scripted effect call node
         let extractCallParams (callNode: Node) =
-            callNode.Values
-            |> List.map (fun l -> ("$" + l.Key + "$", l.ValueText))
+            let leaves = callNode.Leaves
+            if leaves.Length = 0 then
+                []
+            else
+                let mutable acc = []
+                for i = leaves.Length - 1 downto 0 do
+                    let l = leaves.[i]
+                    acc <- ("$" + l.Key + "$", l.ValueText) :: acc
+                acc
 
-        let getScriptedEffectTargets (callParams: (string * string) list) (effect: ScriptedEffect) =
-            let substituteAndFilter (normalize: string -> string) (targets: string list) =
-                targets
-                |> List.map (fun target -> substituteParams callParams target |> normalize)
-                |> List.filter (fun target -> not (target.Contains("$")))
-                |> Set.ofList
+        let addTargets (callParams: (string * string) list) (effect: ScriptedEffect) (savedSet: Set<string>, usedSet: Set<string>) =
+            let mutable sAcc = savedSet
+            for target in effect.SavedEventTargets do
+                let resolved = if List.isEmpty callParams then target else substituteParams callParams target
+                if resolved.IndexOf('$') < 0 then
+                    sAcc <- Set.add resolved sAcc
 
-            substituteAndFilter id effect.SavedEventTargets, substituteAndFilter eventTargetName effect.UsedEventTargets
+            let mutable uAcc = usedSet
+            for target in effect.UsedEventTargets do
+                let resolved = (if List.isEmpty callParams then target else substituteParams callParams target) |> eventTargetName
+                if resolved.IndexOf('$') < 0 then
+                    uAcc <- Set.add resolved uAcc
 
-        let effectsFirstByLower =
-            let d = System.Collections.Generic.Dictionary<int, ScriptedEffect>()
-            for eff in effects do
-                if not (d.ContainsKey eff.Name.lower) then
-                    d.[eff.Name.lower] <- eff
-            d
+            sAcc, uAcc
 
-        let fNode =
-            (fun (x: Node) (s, u) ->
-                let inner (leaf: Leaf) =
-                    match effectsFirstByLower.TryGetValue leaf.KeyId.lower with
-                    | true, e ->
-                        let callParams =
-                            x.Nodes
-                            |> Seq.tryFind (fun n -> n.KeyId.lower = leaf.KeyId.lower)
-                            |> Option.map extractCallParams
-                            |> Option.defaultValue []
+        let mutable s2 = s
+        let mutable u2 = u
 
-                        Some(getScriptedEffectTargets callParams e)
-                    | false, _ -> None
+        let rec visit (node: Node) =
+            let leaves = node.Leaves
+            let nodes = node.Nodes
 
-                let leafTargets =
-                    x.Values
-                    |> List.choose inner
+            for i = 0 to leaves.Length - 1 do
+                let leaf = leaves.[i]
+                match effectsFirstByLower.TryGetValue leaf.KeyId.lower with
+                | true, eff when not (List.isEmpty eff.SavedEventTargets && List.isEmpty eff.UsedEventTargets) ->
+                    let mutable callParams = []
+                    let mutable j = 0
+                    let mutable found = false
+                    while not found && j < nodes.Length do
+                        if nodes.[j].KeyId.lower = leaf.KeyId.lower then
+                            callParams <- extractCallParams nodes.[j]
+                            found <- true
+                        j <- j + 1
+                    let ns, nu = addTargets callParams eff (s2, u2)
+                    s2 <- ns
+                    u2 <- nu
+                | _ -> ()
 
-                let nodeTargets =
-                    match effectsFirstByLower.TryGetValue x.KeyId.lower with
-                    | true, e -> [ getScriptedEffectTargets (extractCallParams x) e ]
-                    | false, _ -> []
+            match effectsFirstByLower.TryGetValue node.KeyId.lower with
+            | true, eff when not (List.isEmpty eff.SavedEventTargets && List.isEmpty eff.UsedEventTargets) ->
+                let ns, nu = addTargets (extractCallParams node) eff (s2, u2)
+                s2 <- ns
+                u2 <- nu
+            | _ -> ()
 
-                (leafTargets @ nodeTargets)
-                |> List.fold (fun (s, u) (s2, u2) ->
-                    Set.union s s2, Set.union u u2) (s, u))
+            for i = 0 to nodes.Length - 1 do
+                visit nodes.[i]
 
-        let fCombine = (fun (s, u) (s2, u2) -> Set.union s s2, Set.union u u2)
-        let s2, u2 = foldNode2 fNode fCombine (s, u) e
+        visit e
+        ((eid, e), s2, u2, r, x)
+
+    let addScriptedEffectTargets
+        (effects: ScriptedEffect list)
+        (item: (string * Node) * Set<string> * Set<string> * string list * Set<string>)
+        =
+        addScriptedEffectTargetsWithDict (buildEffectsFirstByLower effects) item
+
+    let private addSystemInitializerWithDict
+        (sinitDict: System.Collections.Generic.Dictionary<string, Node>)
+        (sinitTargetsCache: System.Collections.Generic.Dictionary<Node, Set<string> * Set<string>>)
+        (((eid, e), s, u, r, x): (string * Node) * Set<string> * Set<string> * string list * Set<string>)
+        =
+        let mutable s2 = s
+        let mutable u2 = u
+
+        let rec visit (node: Node) =
+            if node.Key = "spawn_system" then
+                let initializer = node.TagText "initializer"
+                match sinitDict.TryGetValue initializer with
+                | true, sys ->
+                    let sysSaved, sysUsed =
+                        match sinitTargetsCache.TryGetValue sys with
+                        | true, cached -> cached
+                        | false, _ ->
+                            let computed = findAllSavedEventTargets sys, findAllUsedEventTargets sys
+                            sinitTargetsCache.[sys] <- computed
+                            computed
+                    s2 <- Set.union s2 sysSaved
+                    u2 <- Set.union u2 sysUsed
+                | false, _ -> ()
+
+            let nodes = node.Nodes
+            for i = 0 to nodes.Length - 1 do
+                visit nodes.[i]
+
+        visit e
         ((eid, e), s2, u2, r, x)
 
     let addSystemInitializer
         (sinits: Node list)
-        (((eid, e), s, u, r, x): (string * Node) * Set<string> * Set<string> * string list * Set<string>)
+        (item: (string * Node) * Set<string> * Set<string> * string list * Set<string>)
         =
-        let fNode =
-            (fun (x: Node) (s, u) ->
-                match x.Key with
-                | "spawn_system" ->
-                    let initializer = x.TagText "initializer"
-
-                    match sinits |> List.tryFind (fun f -> f.Key == initializer) with
-                    | None -> s, u
-                    | Some sys ->
-                        (findAllSavedEventTargets sys |> Set.toList) @ s,
-                        (findAllUsedEventTargets sys |> Set.toList) @ u
-                | _ -> s, u)
-
-        let fCombine = (fun (s, u) (s2, u2) -> s @ s2, u @ u2)
-        let s2, u2 = foldNode2 fNode fCombine (s |> Set.toList, u |> Set.toList) e
-        ((eid, e), s2 |> Set.ofList, u2 |> Set.ofList, r, x)
+        let d = System.Collections.Generic.Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase)
+        for f in sinits do
+            if not (d.ContainsKey f.Key) then
+                d.[f.Key] <- f
+        addSystemInitializerWithDict d (System.Collections.Generic.Dictionary<Node, Set<string> * Set<string>>(HashIdentity.Reference)) item
 
     let checkEventChain
         (effects: ScriptedEffect list)
@@ -231,7 +275,14 @@ module STLEventValidation =
         (globals: Set<string>)
         (events: Node list)
         =
-        let filterParams = Set.filter (fun (s: string) -> not (s.Contains("$")))
+        let effectsFirstByLower = buildEffectsFirstByLower effects
+        let sinitDict = System.Collections.Generic.Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase)
+        for f in sinits do
+            if not (sinitDict.ContainsKey f.Key) then
+                sinitDict.[f.Key] <- f
+        let sinitTargetsCache = System.Collections.Generic.Dictionary<Node, Set<string> * Set<string>>(HashIdentity.Reference)
+
+        let filterParams = Set.filter (fun (s: string) -> s.IndexOf('$') < 0)
         let mutable current =
             events
             |> List.map (fun e ->
@@ -239,68 +290,54 @@ module STLEventValidation =
                  findAllSavedEventTargets e |> filterParams,
                  findAllUsedEventTargets e |> filterParams,
                  findAllReferencedEvents projects e,
-                 findAllExistsEventTargets e |> filterParams))
-            //|> List.map (fun (e, s, u, r, x) -> log "%s %A %A %A %A" e.ID s u r x; (e, s, u, r, x))
-            //|> (fun f -> log "%A" f; f)
-            |> List.map (addScriptedEffectTargets effects)
-            |> List.map (addSystemInitializer sinits)
-            //|> List.map (fun (e, s, u, r, x) -> log "%s %A %A %A %A" e.ID s u r x; (e, s, u, r, x))
-            |> List.map (fun (e, s, u, r, x) -> e, s, s, Set.difference u s, r, x, x)
-
-        let getRequiredTargets (ids: string list) =
-            if List.isEmpty ids then
-                Set.empty
-            else
-                let ret =
-                    ids
-                    |> List.choose (fun x ->
-                        current
-                        |> List.tryPick (fun ((e2id, e2), _, _, u2, _, _, _) ->
-                            if e2id = x then Some(Set.toList u2) else None))
-                    |> List.collect id
-                    |> Set.ofList
-                // log "%A" ret
-                ret
-
-        let getExistsTargets currentx (ids: string list) =
-            let inter =
-                ids
-                |> List.choose (fun x ->
-                    current
-                    |> List.tryPick (fun ((e2id, e2), _, _, u2, _, _, x2) -> if e2id = x then Some(u2, x2) else None))
-
-            let all =
-                inter |> List.fold (fun xs (u, x) -> Set.union (Set.union u x) xs) currentx
-
-            let ret =
-                inter
-                |> List.fold
-                    (fun xs (u, x) ->
-                        xs
-                        |> Set.toList
-                        |> List.fold
-                            (fun nxs nx ->
-                                if Set.contains nx u && not (Set.contains nx x) then
-                                    nxs
-                                else
-                                    nx :: nxs)
-                            []
-                        |> Set.ofList)
-                    all
-            // log "%A" ret
-            ret
-
-        let update (e, os, s, u, r, ox, x) =
-            e, os, s, Set.difference (Set.union u (getRequiredTargets r)) os, r, ox, Set.union x (getExistsTargets x r)
+                 findAllExistsEventTargets e |> filterParams)
+                |> addScriptedEffectTargetsWithDict effectsFirstByLower
+                |> addSystemInitializerWithDict sinitDict sinitTargetsCache
+                |> fun (ev, s, u, r, x) -> ev, s, s, Set.difference u s, r, x, x)
 
         let mutable i = 0
 
         let step es =
-            //log "%A" current
             i <- i + 1
-            let before = current
-            current <- es |> List.map update
-            current = before || i > 100
+            let byId = System.Collections.Generic.Dictionary<string, Set<string> * Set<string>>(StringComparer.Ordinal)
+            for ((e2id, _), _, _, u2, _, _, x2) in current do
+                if not (byId.ContainsKey e2id) then
+                    byId.[e2id] <- (u2, x2)
+
+            let mutable changed = false
+            let next =
+                es
+                |> List.map (fun ((e, os, s, u, r, ox, x) as item) ->
+                    if List.isEmpty r then
+                        item
+                    else
+                        let mutable req = u
+                        let mutable allExists = x
+                        let inter = ResizeArray<Set<string> * Set<string>>()
+                        for refId in r do
+                            match byId.TryGetValue refId with
+                            | true, ((u2, x2) as pair) ->
+                                req <- Set.union req u2
+                                allExists <- Set.union allExists (Set.union u2 x2)
+                                inter.Add(pair)
+                            | false, _ -> ()
+
+                        let nextU = Set.difference req os
+                        let mutable nextX = allExists
+                        for k = 0 to inter.Count - 1 do
+                            let u2, x2 = inter.[k]
+                            for nx in u2 do
+                                if not (Set.contains nx x2) then
+                                    nextX <- Set.remove nx nextX
+                        let finalX = Set.union x nextX
+                        if nextU <> u || finalX <> x then
+                            changed <- true
+                            e, os, s, nextU, r, ox, finalX
+                        else
+                            item)
+
+            current <- next
+            not changed || i > 100
 
         while not (step current) do
             ()

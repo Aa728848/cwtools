@@ -881,7 +881,8 @@ module STLGameFunctions =
           projectLocationScopes: Map<string, Set<Scope>>
           situationTargetScopes: Map<string, Set<Scope>>
           situationEventTargetScopes: Map<string, Set<Scope>>
-          expandedNodeOwners: Dictionary<Node, struct (Entity * Node)> }
+          expandedNodeOwners: Dictionary<Node, struct (Entity * Node)>
+          expandedFileIndexes: HashSet<int> }
 
     type private CarrierSnapshotResult =
         { snapshot: CarrierInferenceSnapshot
@@ -1725,6 +1726,7 @@ module STLGameFunctions =
             // their concrete caller/root ownership by object identity so contextual
             // event-target inference does not jump back to the unexpanded template.
             let expandedNodeOwners = emptyExpandedNodeOwners ()
+            let expandedFileIndexes = HashSet<int>()
             let rootNodeCache = Dictionary<Node, Node array>(HashIdentity.Reference)
             let cachedAllNodes (root: Node) =
                 match rootNodeCache.TryGetValue root with
@@ -1736,13 +1738,22 @@ module STLGameFunctions =
 
             for entity in entities do
                 checkCancellation ()
+                let entityFileIdx =
+                    if String.Equals(entity.entity.Position.FileName, entity.filepath, StringComparison.OrdinalIgnoreCase) then
+                        entity.entity.Position.FileIndex
+                    else
+                        -1
                 for root in entity.entity.Nodes do
                     for node in cachedAllNodes root do
-                        if
-                            not (String.IsNullOrWhiteSpace node.Position.FileName)
-                            && not (String.Equals(node.Position.FileName, entity.filepath, StringComparison.OrdinalIgnoreCase))
-                        then
-                            expandedNodeOwners[node] <- struct (entity, root)
+                        let nodeFileIdx = node.Position.FileIndex
+                        if nodeFileIdx <> entityFileIdx then
+                            let nodeFileName = node.Position.FileName
+                            if
+                                not (String.IsNullOrWhiteSpace nodeFileName)
+                                && not (String.Equals(nodeFileName, entity.filepath, StringComparison.OrdinalIgnoreCase))
+                            then
+                                expandedNodeOwners[node] <- struct (entity, root)
+                                expandedFileIndexes.Add nodeFileIdx |> ignore
 
             let eventDefinitions = Dictionary<string, struct (Entity * Node)>(StringComparer.OrdinalIgnoreCase)
             let carrierEventIds = HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -2054,7 +2065,10 @@ module STLGameFunctions =
                                                 c
                                         let isExpandedNode =
                                             if cachedIsExpanded < 0 then
-                                                let v = expandedNodeOwners.ContainsKey node
+                                                let v =
+                                                    expandedNodeOwners.Count > 0
+                                                    && expandedFileIndexes.Contains node.Position.FileIndex
+                                                    && expandedNodeOwners.ContainsKey node
                                                 cachedIsExpanded <- if v then 1 else 0
                                                 v
                                             else
@@ -2197,7 +2211,8 @@ module STLGameFunctions =
                   projectLocationScopes = projectLocationScopes
                   situationTargetScopes = situationScopes
                   situationEventTargetScopes = situationEventTargetScopes
-                  expandedNodeOwners = expandedNodeOwners }
+                  expandedNodeOwners = expandedNodeOwners
+                  expandedFileIndexes = expandedFileIndexes }
 
             checkCancellation ()
             startedAt.Stop()
@@ -2237,7 +2252,8 @@ module STLGameFunctions =
                   projectLocationScopes = Map.empty
                   situationTargetScopes = Map.empty
                   situationEventTargetScopes = Map.empty
-                  expandedNodeOwners = emptyExpandedNodeOwners () }
+                  expandedNodeOwners = emptyExpandedNodeOwners ()
+                  expandedFileIndexes = HashSet<int>() }
 
             let result snapshot isComplete =
                 { snapshot = snapshot
@@ -2287,14 +2303,26 @@ module STLGameFunctions =
             request ()
 
         let tryEntityAndRoot (snapshot: CarrierInferenceSnapshot) (node: Node) =
-            match snapshot.expandedNodeOwners.TryGetValue node with
-            | true, struct (entity, root) -> Some(entity, root)
-            | _ ->
+            let mutable owner = Unchecked.defaultof<struct (Entity * Node)>
+            if
+                snapshot.expandedNodeOwners.Count > 0
+                && snapshot.expandedFileIndexes.Contains node.Position.FileIndex
+                && snapshot.expandedNodeOwners.TryGetValue(node, &owner)
+            then
+                let struct (entity, root) = owner
+                Some(entity, root)
+            else
                 resources.GetEntityByFilePath node.Position.FileName
                 |> Option.bind (fun struct (entity, _) ->
-                    entity.entity.Nodes
-                    |> Seq.tryFind (fun root -> rangeContainsRange root.Position node.Position)
-                    |> Option.map (fun root -> entity, root))
+                    let roots = entity.entity.Nodes
+                    let mutable found = None
+                    let mutable i = 0
+                    while found.IsNone && i < roots.Length do
+                        let r = roots.[i]
+                        if rangeContainsRange r.Position node.Position then
+                            found <- Some(entity, r)
+                        i <- i + 1
+                    found)
 
         member _.Invalidate() = snapshotGate.Invalidate()
 

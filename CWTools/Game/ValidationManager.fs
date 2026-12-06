@@ -874,7 +874,7 @@ type ValidationManager<'T when 'T :> ComputedData>
                         res
                         |> function
                             | Invalid(_, es) ->
-                                Invalid(Guid.NewGuid(), es |> List.filter (fun error -> error.range.FileIndex = fileIndex))
+                                Invalid(nextInvalidId (), es |> List.filter (fun error -> error.range.FileIndex = fileIndex))
                             | _ -> OK
 
             let directErrors =

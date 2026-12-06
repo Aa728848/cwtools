@@ -83,7 +83,7 @@ module LocalisationString =
         match keys.Contains r with
         | true ->
             if String.Equals(r, entry.key, StringComparison.Ordinal) && not (List.contains r hardcodedLocalisation) then
-                Invalid(Guid.NewGuid(), [ invManual ErrorCodes.RecursiveLocRef entry.position entry.key None ])
+                Invalid(nextInvalidId (), [ invManual ErrorCodes.RecursiveLocRef entry.position entry.key None ])
             else
                 OK
         | false ->
@@ -94,7 +94,7 @@ module LocalisationString =
                     OK
                 else
                     Invalid(
-                        Guid.NewGuid(),
+                        nextInvalidId (),
                         [ invManual (ErrorCodes.UndefinedLocReference entry.key r (lang :> obj)) entry.position entry.key None ]
                     )
             elif r.StartsWith("var_") || r.StartsWith("event_target:") || r.StartsWith("parameter:") || r.Contains("_planet") || r.Contains("_system") || r.Contains("_country") then
@@ -112,7 +112,7 @@ module LocalisationString =
                         OK
                     else
                         Invalid(
-                            Guid.NewGuid(),
+                            nextInvalidId (),
                             [ invManual
                                   (ErrorCodes.UndefinedLocReference entry.key r (lang :> obj))
                                   entry.position
@@ -132,7 +132,7 @@ module LocalisationString =
         let validateInvalidChars _ (e: LocEntry) =
             match e.errorRanges with
             | None -> OK
-            | Some value -> Invalid(Guid.NewGuid(), [ invManual (ErrorCodes.LocInvalidChars e.key) value e.key None ])
+            | Some value -> Invalid(nextInvalidId (), [ invManual (ErrorCodes.LocInvalidChars e.key) value e.key None ])
 
         let validateQuotes _ (e: LocEntry) =
             let invisibleChars =
@@ -160,7 +160,7 @@ module LocalisationString =
                 desc.Length >= 2 && desc.StartsWith '\"' && desc.EndsWith '\"'
 
             if desc <> "" && not properlyWrapped then
-                Invalid(Guid.NewGuid(), [ invManual (ErrorCodes.LocMissingQuote e.key) e.position e.key None ])
+                Invalid(nextInvalidId (), [ invManual (ErrorCodes.LocMissingQuote e.key) e.position e.key None ])
             else
                 OK
 
@@ -168,15 +168,15 @@ module LocalisationString =
             match cr with
             | LocContextResult.Found _ -> OK
             | LocNotFound s ->
-                Invalid(Guid.NewGuid(), [ invManual (ErrorCodes.InvalidLocCommand e.key s) e.position e.key None ])
+                Invalid(nextInvalidId (), [ invManual (ErrorCodes.InvalidLocCommand e.key s) e.position e.key None ])
             | LocNotFoundInType(s, dataType, confident) ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual (ErrorCodes.LocCommandNotInDataType e.key s dataType confident) e.position e.key None ]
                 )
             | LocContextResult.NewScope s ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.CustomError
                               (sprintf "Localisation command does not end in a command but ends in scope %O" s)
@@ -187,7 +187,7 @@ module LocalisationString =
                 )
             | LocContextResult.WrongScope(c, actual, expected: Scope list) ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.LocCommandWrongScope
                               c
@@ -229,7 +229,7 @@ module LocalisationString =
                     if v.desc == "\"REPLACE_ME\"" || v.desc == "\"TODO_CD\"" then
                         s
                         <&&> Invalid(
-                            Guid.NewGuid(),
+                            nextInvalidId (),
                             [ invManual (ErrorCodes.ReplaceMeLoc v.key lang) v.position v.key None ]
                         )
                     else
@@ -343,7 +343,7 @@ module LocalisationString =
             match localisationCommandValidator startContext c with
             | LocContextResult.WrongScope(c, actual, expected: Scope list) ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.LocCommandWrongScope
                               c
@@ -375,12 +375,12 @@ module LocalisationString =
             match localisationCommandValidator startContext eventtargets c with
             | LocNotFound s ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual (ErrorCodes.InvalidLocCommand locentry.key s) locentry.position locentry.key None ]
                 )
             | LocNotFoundInType(s, dataType, confident) ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.LocCommandNotInDataType locentry.key s dataType confident)
                           locentry.position
@@ -389,7 +389,7 @@ module LocalisationString =
                 )
             | LocContextResult.NewScope s ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.CustomError
                               (sprintf "Localisation command does not end in a command but ends in scope %O" s)
@@ -400,7 +400,7 @@ module LocalisationString =
                 )
             | LocContextResult.WrongScope(c, actual, expected: Scope list) ->
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ invManual
                           (ErrorCodes.LocCommandWrongScope
                               c
@@ -432,6 +432,6 @@ module LocalisationString =
         results.Values |> List.ofSeq |> List.filter (fun (v, _, _, _) -> not v)
         <&!&> (fun (_, _, error, pos) ->
             if pos.IsSome then
-                Invalid(Guid.NewGuid(), [ createInvalid error pos ])
+                Invalid(nextInvalidId (), [ createInvalid error pos ])
             else
                 OK)

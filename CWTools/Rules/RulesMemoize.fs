@@ -413,7 +413,7 @@ let memoizeRulesWith
         CompiledRuleSet(own, baseAliases, subtypedAliases)
 
     let dict =
-        System.Collections.Concurrent.ConcurrentDictionary<NewRule array, MemoBucket<CompiledRuleSet>>(HashIdentity.Reference)
+        System.Collections.Concurrent.ConcurrentDictionary<NewRule array, MemoBucket<CompiledRuleSet>>(256, 256, HashIdentity.Reference)
 
     let buildBucket (rules: NewRule array) =
         let relevant = extractRelevantSubtypes rules
@@ -422,7 +422,7 @@ let memoizeRulesWith
             Static(
                 System.Lazy<_>(
                     (fun () -> memFunction rules []),
-                    System.Threading.LazyThreadSafetyMode.ExecutionAndPublication
+                    System.Threading.LazyThreadSafetyMode.PublicationOnly
                 )
             )
         elif relevant.Length <= 64 then
@@ -439,7 +439,10 @@ let memoizeRulesWith
         loop items
 
     fun (rules: NewRule array) (subtypes: string list) ->
-        let bucket = dict.GetOrAdd(rules, buildBucket)
+        let bucket =
+            match dict.TryGetValue(rules) with
+            | true, existing -> existing
+            | false, _ -> dict.GetOrAdd(rules, buildBucket)
 
         match bucket with
         | Static entry -> entry.Value

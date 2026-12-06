@@ -92,6 +92,22 @@ module STLProcess =
         || (let mutable parsed = 0 in System.Int32.TryParse(key, &parsed))
         || key.StartsWith("scaled_modifier", StringComparison.OrdinalIgnoreCase)
 
+    let mutable private cachedRawAllScopes: Scope list = []
+    let mutable private cachedAllScopesSorted: Scope list = []
+    let mutable private cachedAllScopesMask = emptyScopeMask
+
+    let private getAllScopesAndMask () =
+        let scopes = scopeManager.AllScopes
+        if obj.ReferenceEquals(scopes, cachedRawAllScopes) && not scopes.IsEmpty then
+            struct (cachedAllScopesSorted, cachedAllScopesMask)
+        else
+            let sorted = scopes |> List.sort
+            let mask = scopeMaskOfList sorted
+            cachedAllScopesSorted <- sorted
+            cachedAllScopesMask <- mask
+            cachedRawAllScopes <- scopes
+            struct (sorted, mask)
+
     let private inferScriptedTriggerScopes
         (strict: bool)
         (vanillaTriggersAndEffects: Dictionary<StringToken, Scope list>)
@@ -100,8 +116,7 @@ module STLProcess =
         (root: string)
         (node: Node)
         =
-        let allScopes = scopeManager.AllScopes
-        let allScopesMask = scopeMaskOfList allScopes
+        let struct (allScopes, allScopesMask) = getAllScopesAndMask ()
 
         let normalizeMask mask =
             if isEmptyScopeMask mask && not strict then allScopesMask else mask
@@ -112,26 +127,32 @@ module STLProcess =
             let addScopes scopes =
                 combined <- intersectScopeMasks combined (normalizeMask scopes)
 
-            for child in current.Children do
+            let nodes = current.Nodes
+            for i = 0 to nodes.Length - 1 do
+                let child = nodes.[i]
+                let childKey = child.Key
                 let childScopes =
                     if
-                        child.Key = root
-                        || child.Key.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase)
+                        childKey = root
+                        || childKey.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase)
                     then
                         allScopesMask
-                    elif isRecursiveScopeBlock child.Key then
+                    elif isRecursiveScopeBlock childKey then
                         inferScopeMask child
                     else
-                        Scopes.STL.sourceScope scopedEffects child.Key |> scopeMaskOfList
+                        Scopes.STL.sourceScope scopedEffects childKey |> scopeMaskOfList
 
                 addScopes childScopes
 
-            for value in current.Values do
+            let leaves = current.Leaves
+            for i = 0 to leaves.Length - 1 do
+                let value = leaves.[i]
+                let valueKey = value.Key
                 let valueScopes =
                     if
-                        value.Key.StartsWith('@')
-                        || value.Key = root
-                        || (current.Key == "calc_true_if" && value.Key == "amount")
+                        valueKey.StartsWith('@')
+                        || valueKey = root
+                        || (current.Key == "calc_true_if" && valueKey == "amount")
                     then
                         allScopesMask
                     else
@@ -146,10 +167,12 @@ module STLProcess =
 
             combined
 
-        // Scope implements the ordering used by the previous Set.toList result.
-        inferScopeMask node
-        |> fun mask -> allScopes |> List.filter (scopeMaskContains mask)
-        |> List.sort
+        // allScopes is pre-sorted once per scopeManager initialization; filtering preserves exact order.
+        let mask = inferScopeMask node
+        if mask = allScopesMask then
+            allScopes
+        else
+            allScopes |> List.filter (scopeMaskContains mask)
 
     // Kept as a Set-returning API for existing consumers outside the Stellaris lookup path.
     let scriptedTriggerScope
@@ -163,30 +186,17 @@ module STLProcess =
         inferScriptedTriggerScopes strict vanillaTriggersAndEffects newTriggersAndEffects scopedEffects root node
         |> Set.ofList
 
-    /// Substitute parameters in a string. Parameters are in the form $PARAM$ or $PARAM|default$
-    let private parameterPattern =
-        System.Text.RegularExpressions.Regex(@"\$([^$|]+)(?:\|([^$]*))?\$", System.Text.RegularExpressions.RegexOptions.Compiled)
-
     let substituteParams (paramList: (string * string) list) (text: string) : string =
         if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
             text
         else
-            let values =
-                paramList
-                |> List.choose (fun (param, value) ->
-                    let name = normalizeParameterKey param
-                    if String.IsNullOrWhiteSpace name then None else Some(name, value))
-                |> Map.ofList
+            let values = Dictionary<string, string>(StringComparer.Ordinal)
+            for (param, value) in paramList do
+                let name = normalizeParameterKey param
+                if not (String.IsNullOrWhiteSpace name) then
+                    values.[name] <- value
 
-            parameterPattern.Replace(
-                text,
-                System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                    let name = m.Groups.[1].Value
-                    match values |> Map.tryFind name with
-                    | Some value -> value
-                    | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                    | None -> m.Value)
-            )
+            ParameterSubstitution.replace values true text
 
     let internal eventTargetName (value: string) =
         let prefix = "event_target:"
@@ -264,17 +274,19 @@ module STLProcess =
     /// Raw fire_on_action targets in an effect body. May contain $PARAM$
     /// placeholders, resolved to concrete on_action names at call sites.
     let findAllFiredOnActions (event: Node) =
-        let fNode =
-            (fun (x: Node) children ->
-                let inner (leaf: Leaf) =
-                    if x.Key == "fire_on_action" && leaf.Key == "on_action" then
-                        Some(leaf.Value.ToRawString())
-                    else
-                        None
+        let fNode (x: Node) (acc: string list) =
+            if x.Key == "fire_on_action" then
+                let mutable res = acc
+                let leaves = x.Leaves
+                for i = 0 to leaves.Length - 1 do
+                    let leaf = leaves.[i]
+                    if leaf.Key == "on_action" then
+                        res <- leaf.Value.ToRawString() :: res
+                res
+            else
+                acc
 
-                (x.Values |> List.choose inner) @ children)
-
-        event |> (foldNode2 fNode (@) []) |> Set.ofList
+        event |> foldNode7 fNode |> Set.ofList
 
     let getScriptedTriggerScope
         (firstRun: bool)
@@ -422,33 +434,38 @@ module STLProcess =
                     | None -> e
                 | _ -> e)
 
-    let rec cloneNode (source: Node) =
-        let rec mapChild =
-            function
-            | NodeC n ->
-                let newNode = Node(n.Key, n.Position)
-                newNode.Trivia <- n.Trivia
-                newNode.AllArray <- n.AllArray |> Array.map mapChild
-                NodeC newNode
-            | LeafC l ->
-                let newLeaf = Leaf(l.Key, l.Value, l.Position, l.Operator)
-                newLeaf.Trivia <- l.Trivia
-                LeafC newLeaf
-            | LeafValueC lv ->
-                let newLeafValue = LeafValue(lv.Value, lv.Position)
-                newLeafValue.Trivia <- lv.Trivia
-                LeafValueC newLeafValue
-            | ValueClauseC vc ->
-                let newVC = ValueClause([||], vc.Position)
-                newVC.Trivia <- vc.Trivia
-                newVC.AllArray <- vc.AllArray |> Array.map mapChild
-                newVC.Keys <- vc.Keys
-                ValueClauseC newVC
-            | CommentC c -> CommentC c
+    let cloneNode (source: Node) =
+        let rec cloneChildren (src: Child array) =
+            if src.Length = 0 then
+                Array.empty
+            else
+                let dst = Array.zeroCreate<Child> src.Length
+                for i = 0 to src.Length - 1 do
+                    dst.[i] <-
+                        match src.[i] with
+                        | NodeC n ->
+                            let newNode = Node.CreateWithKeyId(n.KeyId, n.Position)
+                            newNode.Trivia <- n.Trivia
+                            newNode.AllArray <- cloneChildren n.AllArray
+                            NodeC newNode
+                        | LeafC l ->
+                            LeafC(Leaf(l.KeyId, l.ValueId, l.Value, l.Position, l.Operator, l.Trivia))
+                        | LeafValueC lv ->
+                            let newLeafValue = LeafValue(lv.Value, lv.Position)
+                            newLeafValue.Trivia <- lv.Trivia
+                            LeafValueC newLeafValue
+                        | ValueClauseC vc ->
+                            let newVC = ValueClause([||], vc.Position)
+                            newVC.Trivia <- vc.Trivia
+                            newVC.AllArray <- cloneChildren vc.AllArray
+                            newVC.Keys <- vc.Keys
+                            ValueClauseC newVC
+                        | CommentC c -> CommentC c
+                dst
 
-        let newNode = Node(source.Key, source.Position)
+        let newNode = Node.CreateWithKeyId(source.KeyId, source.Position)
         newNode.Trivia <- source.Trivia
-        newNode.AllArray <- source.AllArray |> Array.map mapChild
+        newNode.AllArray <- cloneChildren source.AllArray
         newNode
 
     let shipProcess = BaseProcess()

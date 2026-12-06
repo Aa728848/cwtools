@@ -244,21 +244,31 @@ module PdxShaderPreprocessor =
             | Some ExpressionNotEquals as operator ->
                 advance ()
                 let right = parseUnary ()
-                let asValue = function
-                    | Symbol name -> Some name
-                    | Defined name -> Some name
-                    | Always -> Some "1"
-                    | Never -> Some "0"
-                    | _ -> None
-
-                match asValue left, asValue right with
-                | Some leftValue, Some rightValue ->
-                    let equality = Equals(leftValue, rightValue)
-
+                let invertIfNe cond =
                     match operator with
-                    | Some ExpressionNotEquals -> negate equality
-                    | _ -> equality
-                | _ -> UnknownCondition text
+                    | Some ExpressionNotEquals -> negate cond
+                    | _ -> cond
+
+                match left, right with
+                | Defined name, Always
+                | Always, Defined name -> invertIfNe (Defined name)
+                | Defined name, Never
+                | Never, Defined name -> invertIfNe (negate (Defined name))
+                | Defined _, Symbol num
+                | Symbol num, Defined _ when
+                    let mutable parsed = 0
+                    Int32.TryParse(num, &parsed) && parsed <> 0 && parsed <> 1 ->
+                    invertIfNe Never
+                | _ ->
+                    let asValue = function
+                        | Symbol name -> Some name
+                        | Always -> Some "1"
+                        | Never -> Some "0"
+                        | _ -> None
+
+                    match asValue left, asValue right with
+                    | Some leftValue, Some rightValue -> invertIfNe (Equals(leftValue, rightValue))
+                    | _ -> UnknownCondition text
             | _ -> left
 
         and parseUnary () =

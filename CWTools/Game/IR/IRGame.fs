@@ -98,115 +98,35 @@ module IRGameFunctions =
             cachedRuleMetadata
 
     let initGame (setupSettings: IRSettings) =
+        let embeddedSettings = StandardGameInit.resolveEmbedded setupSettings createEmbeddedSettings
         let validationSettings =
-            { validators = CWTools.Validation.ValidationCore.toLocalStructureValidators [ validateIfWithNoEffect, "ifnoeffect" ]
-              globalValidators = []
-              dynamicValidators = []
-              experimentalValidators = []
-              heavyExperimentalValidators = []
-              experimental = false
-              fileValidators = []
-              globalFileValidators = []
-              lookupValidators = []
-              globalLookupValidators = commonValidationRules
-              lookupFileValidators = []
-              scriptedParamsValidators = []
-              useRules = true
-              debugRulesOnly = false
-              localisationValidators = [] }
+            StandardGameInit.mkValidationSettings [ validateIfWithNoEffect, "ifnoeffect" ] commonValidationRules [] false
+        let locDataTypes = StandardGameInit.jominiLocDataTypes embeddedSettings
 
-        let embeddedSettings =
-            match setupSettings.embedded with
-            | FromConfig(ef, crd) ->
-                createEmbeddedSettings
-                    ef
-                    crd
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    None
-            | Metadata cmd ->
-                createEmbeddedSettings
-                    []
-                    []
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    (Some cmd)
-            | ManualSettings e -> e
-
-        let settings =
-            { rootDirectories = setupSettings.rootDirectories
-              excludeGlobPatterns = setupSettings.excludeGlobPatterns
-              embedded = embeddedSettings
-              GameSettings.rules = setupSettings.rules
-              validation = setupSettings.validation
-              scriptFolders = setupSettings.scriptFolders
-              modFilter = setupSettings.modFilter
-              initialLookup = IRLookup()
-              maxFileSize = setupSettings.maxFileSize
-              enableInlineScripts = false }
-
-        if scopeManager.Initialized |> not then
-            eprintfn "%A has no scopes" (settings.rootDirectories |> Array.head)
-        else
-            ()
-
-        let jominiLocDataTypes =
-            settings.embedded.localisationCommands
-            |> function
-                | Jomini dts -> Some dts
-                | _ -> None
-
-        let processLocalisationFunction lookup =
-            (createJominiLocalisationFunctions jominiLocDataTypes lookup)
-
-        let rulesManagerSettings =
-            { rulesSettings = settings.rules
-              useFormulas = true
-              stellarisScopeTriggers = false
-              parseScope = scopeManager.ParseScope()
-              allScopes = scopeManager.AllScopes
-              anyScope = scopeManager.AnyScope
-              scopeGroups = scopeManager.ScopeGroups
-              changeScope = changeScope
-              scopeContextOverride = fun _ _ -> None
-              defaultContext = defaultContext
-              defaultLang = IR IRLang.English
-              oneToOneScopesNames = oneToOneScopesNames
-              loadConfigRulesHook = Hooks.loadConfigRulesHook
-              refreshConfigBeforeFirstTypesHook = refreshConfigBeforeFirstTypesHook
-              refreshConfigAfterFirstTypesHook = Hooks.refreshConfigAfterFirstTypesHook false
-              refreshConfigAfterVarDefHook = Hooks.refreshConfigAfterVarDefHook false
-              locFunctions = processLocalisationFunction }
-
-        let game =
-            GameObject<IRComputedData, IRLookup>.CreateGame
-                ((settings,
-                  "imperator",
-                  scriptFolders,
-                  Compute.Jomini.computeJominiData,
-                  Compute.Jomini.computeJominiDataUpdate,
-                  (IRLocalisationService >> (fun f -> f :> ILocalisationAPICreator)),
-                  processLocalisationFunction,
-                  defaultContext,
-                  noneContext,
-                  Encoding.UTF8,
-                  Encoding.GetEncoding(1252),
-                  validationSettings,
-                  Hooks.globalLocalisation,
-                  (fun _ _ -> ()),
-                  ".yml",
-                  rulesManagerSettings,
-                  setupSettings.debugSettings))
-                afterInit
-
-        let defaultLang =
-            settings.validation.langs
-            |> Array.tryHead
-            |> Option.defaultValue (IR IRLang.English)
-
-        (game, defaultLang)
+        StandardGameInit.createGameAndLang
+            setupSettings
+            embeddedSettings
+            validationSettings
+            IRLookup
+            "imperator"
+            scriptFolders
+            Compute.Jomini.computeJominiData
+            Compute.Jomini.computeJominiDataUpdate
+            (IRLocalisationService >> (fun f -> f :> ILocalisationAPICreator))
+            (createJominiLocalisationFunctions locDataTypes)
+            true
+            changeScope
+            defaultContext
+            noneContext
+            (IR IRLang.English)
+            (IR IRLang.English)
+            oneToOneScopesNames
+            Hooks.loadConfigRulesHook
+            refreshConfigBeforeFirstTypesHook
+            (Hooks.refreshConfigAfterFirstTypesHook false)
+            (Hooks.refreshConfigAfterVarDefHook false)
+            ".yml"
+            afterInit
 
 open IRGameFunctions
 

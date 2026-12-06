@@ -39,133 +39,48 @@ module JominiGameFunctions =
             cachedRuleMetadata
 
     let initGame (setupSettings: GameSetupSettings<JominiLookup>) (profile: JominiGameProfile) =
+        let globalLookupValidators =
+            if profile.includeModifierValidators then
+                [ validateUndefinedModifierTypes, "undefinedmodifiers"
+                  validateDefinitionInjections, "definitioninjections"
+                  validateConfiguredOnActionEventTypes, "configuredonactioneventtypes" ]
+                @ commonValidationRules
+            else
+                commonValidationRules
+
+        let embeddedSettings = StandardGameInit.resolveEmbedded setupSettings createEmbeddedSettings
         let validationSettings =
-            { validators = CWTools.Validation.ValidationCore.toLocalStructureValidators [ validateIfWithNoEffect, "ifnoeffect" ]
-              globalValidators = []
-              dynamicValidators = []
-              experimentalValidators = []
-              heavyExperimentalValidators = []
-              experimental = false
-              fileValidators = []
-              globalFileValidators = []
-              lookupValidators = []
-              globalLookupValidators =
-                if profile.includeModifierValidators then
-                    [ validateUndefinedModifierTypes, "undefinedmodifiers"
-                      validateDefinitionInjections, "definitioninjections"
-                      validateConfiguredOnActionEventTypes, "configuredonactioneventtypes" ]
-                    @ commonValidationRules
-                else
-                    commonValidationRules
-              lookupFileValidators = []
-              scriptedParamsValidators = []
-              useRules = true
-              debugRulesOnly = false
-              localisationValidators = [] }
-
-        let embeddedSettings =
-            match setupSettings.embedded with
-            | FromConfig(ef, crd) ->
-                createEmbeddedSettings
-                    ef
-                    crd
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    None
-            | Metadata cmd ->
-                createEmbeddedSettings
-                    []
-                    []
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    (Some cmd)
-            | ManualSettings e -> e
-
-        let settings =
-            { rootDirectories = setupSettings.rootDirectories
-              excludeGlobPatterns = setupSettings.excludeGlobPatterns
-              embedded = embeddedSettings
-              GameSettings.rules = setupSettings.rules
-              validation = setupSettings.validation
-              scriptFolders = setupSettings.scriptFolders
-              modFilter = setupSettings.modFilter
-              initialLookup = JominiLookup()
-              maxFileSize = setupSettings.maxFileSize
-              enableInlineScripts = false }
-
-        if scopeManager.Initialized |> not then
-            eprintfn "%A has no scopes" (settings.rootDirectories |> Array.head)
-        else
-            ()
-
-        let settings =
-            { settings with
-                initialLookup = JominiLookup() }
-
+            StandardGameInit.mkValidationSettings [ validateIfWithNoEffect, "ifnoeffect" ] globalLookupValidators [] false
         let changeScope =
             Scopes.createJominiChangeScope
                 profile.oneToOneScopes
                 (Scopes.complexVarPrefixFun "variable:from:" "variable:")
+        let locDataTypes = StandardGameInit.jominiLocDataTypes embeddedSettings
 
-        let jominiLocDataTypes =
-            settings.embedded.localisationCommands
-            |> function
-                | Jomini dts -> Some dts
-                | _ -> None
-
-        let processLocalisationFunction lookup =
-            (createJominiLocalisationFunctions jominiLocDataTypes lookup)
-
-        let rulesManagerSettings =
-            { rulesSettings = settings.rules
-              useFormulas = true
-              stellarisScopeTriggers = false
-              parseScope = scopeManager.ParseScope()
-              allScopes = scopeManager.AllScopes
-              anyScope = scopeManager.AnyScope
-              scopeGroups = scopeManager.ScopeGroups
-              changeScope = changeScope
-              scopeContextOverride = fun _ _ -> None
-              defaultContext = CWTools.Process.Scopes.Scopes.defaultContext
-              defaultLang = profile.defaultLang
-              oneToOneScopesNames = profile.oneToOneScopesNames
-              loadConfigRulesHook = Hooks.loadConfigRulesHook
-              refreshConfigBeforeFirstTypesHook = Hooks.refreshConfigBeforeFirstTypesHook
-              refreshConfigAfterFirstTypesHook = Hooks.refreshConfigAfterFirstTypesHook true
-              refreshConfigAfterVarDefHook = Hooks.refreshConfigAfterVarDefHook true
-              locFunctions = processLocalisationFunction }
-
-        let scriptFolders = profile.scriptFolders
-
-        let game =
-            GameObject.CreateGame
-                ((settings,
-                  profile.gameName,
-                  scriptFolders,
-                  Compute.Jomini.computeJominiData,
-                  Compute.Jomini.computeJominiDataUpdate,
-                  profile.localisationService,
-                  processLocalisationFunction,
-                  CWTools.Process.Scopes.Scopes.defaultContext,
-                  CWTools.Process.Scopes.Scopes.noneContext,
-                  Encoding.UTF8,
-                  Encoding.GetEncoding(1252),
-                  validationSettings,
-                  Hooks.globalLocalisation,
-                  (fun _ _ -> ()),
-                  ".yml",
-                  rulesManagerSettings,
-                  setupSettings.debugSettings))
-                profile.afterInit
-
-        let defaultLang =
-            settings.validation.langs
-            |> Array.tryHead
-            |> Option.defaultValue profile.defaultLang
-
-        (game, defaultLang)
+        StandardGameInit.createGameAndLang
+            setupSettings
+            embeddedSettings
+            validationSettings
+            JominiLookup
+            profile.gameName
+            profile.scriptFolders
+            Compute.Jomini.computeJominiData
+            Compute.Jomini.computeJominiDataUpdate
+            profile.localisationService
+            (createJominiLocalisationFunctions locDataTypes)
+            true
+            changeScope
+            Scopes.defaultContext
+            Scopes.noneContext
+            profile.defaultLang
+            profile.defaultLang
+            profile.oneToOneScopesNames
+            Hooks.loadConfigRulesHook
+            Hooks.refreshConfigBeforeFirstTypesHook
+            (Hooks.refreshConfigAfterFirstTypesHook true)
+            (Hooks.refreshConfigAfterVarDefHook true)
+            ".yml"
+            profile.afterInit
 
 open JominiGameFunctions
 

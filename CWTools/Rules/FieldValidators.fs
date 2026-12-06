@@ -272,7 +272,7 @@ module internal FieldValidators =
                         leafornode
                     <&&&> errors
             // | ValueType.Specific s ->
-            //     // if trimQuote key == s then OK else Invalid (Guid.NewGuid(), [inv (ErrorCodes.ConfigRulesUnexpectedValue (sprintf "Expecting value %s" s) severity) leafornode])
+            //     // if trimQuote key == s then OK else Invalid (nextInvalidId (), [inv (ErrorCodes.ConfigRulesUnexpectedValue (sprintf "Expecting value %s" s) severity) leafornode])
             //     if id = s.lower then errors else inv (ErrorCodes.ConfigRulesUnexpectedValue (sprintf "Expecting value %s" (StringResource.stringManager.GetStringForID(s.normal))) severity) leafornode <&&&> errors
             | ValueType.Percent ->
                 if key.EndsWith('%') then
@@ -1283,7 +1283,7 @@ module internal FieldValidators =
                 | VarNotFound s -> inv (ErrorCodes.ConfigRulesUnsetVariable s) leafornode <&&&> errors
                 | ScopeResult.WrongScope(command, prevscope, expected, refHint) ->
                     Invalid(
-                        Guid.NewGuid(),
+                        nextInvalidId (),
                         [ inv
                               (ErrorCodes.ConfigRulesErrorInTarget command (prevscope.ToString()) $"%A{expected}")
                               leafornode ]

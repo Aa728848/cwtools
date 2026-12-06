@@ -991,9 +991,26 @@ type InfoService
 
         let tryFindLeafAtPos (pos: pos) (root: Node) =
             let rec loop path (node: Node) =
-                match node.Leaves |> Seq.tryFind (fun leaf -> rangeContainsPos leaf.Position pos) with
-                | Some leaf -> Some(List.rev (node :: path), leaf)
-                | None -> node.Nodes |> Seq.tryPick (loop (node :: path))
+                let leaves = node.Leaves
+                let mutable foundLeaf: Leaf | null = null
+                let mutable i = 0
+                while isNull foundLeaf && i < leaves.Length do
+                    let leaf = leaves.[i]
+                    if rangeContainsPos leaf.Position pos then
+                        foundLeaf <- leaf
+                    i <- i + 1
+
+                if not (isNull foundLeaf) then
+                    Some(List.rev (node :: path), foundLeaf)
+                else
+                    let nodes = node.Nodes
+                    let nextPath = node :: path
+                    let mutable result = None
+                    let mutable j = 0
+                    while result.IsNone && j < nodes.Length do
+                        result <- loop nextPath nodes.[j]
+                        j <- j + 1
+                    result
 
             loop [] root
 
@@ -1049,25 +1066,27 @@ type InfoService
                         | _ -> None
                     | _ -> None)
 
-            match aliasParamMarkers.Length, tryFindLeafAtPos pos entity.entity with
-            | 0, _
-            | _, None -> None
-            | _, Some(path, leaf) ->
-                match tryFindParameterOwner path with
+            if aliasParamMarkers.Length = 0 then
+                None
+            else
+                match tryFindLeafAtPos pos entity.entity with
                 | None -> None
-                | Some(owner, parameterIndex) ->
-                    aliasParamMarkers
-                    |> Seq.tryPick (fun (aliasName, selectorField) ->
-                        let selectedAlias = owner.TagText selectorField
+                | Some(path, leaf) ->
+                    match tryFindParameterOwner path with
+                    | None -> None
+                    | Some(owner, parameterIndex) ->
+                        aliasParamMarkers
+                        |> Seq.tryPick (fun (aliasName, selectorField) ->
+                            let selectedAlias = owner.TagText selectorField
 
-                        match String.IsNullOrWhiteSpace selectedAlias, trySelectedAliasRules aliasName selectedAlias with
-                        | true, _
-                        | _, None -> None
-                        | false, Some rules ->
-                            path
-                            |> List.skip (parameterIndex + 1)
-                            |> tryRulesForPath rules
-                            |> Option.bind (fun rules -> tryLeafInfo rules leaf))
+                            match String.IsNullOrWhiteSpace selectedAlias, trySelectedAliasRules aliasName selectedAlias with
+                            | true, _
+                            | _, None -> None
+                            | false, Some rules ->
+                                path
+                                |> List.skip (parameterIndex + 1)
+                                |> tryRulesForPath rules
+                                |> Option.bind (fun rules -> tryLeafInfo rules leaf))
 
         let ruleCtx = ctx
         let ctx = ruleCtx, (None, None, None)
@@ -1198,7 +1217,7 @@ type InfoService
         pathFilteredTypes |> List.fold (infoServiceBase node) acc
 
 
-    let getTypesInEntity () = // (entity : Entity) =
+    let getTypesInEntityFiltered (onlyType: string | null) = // (entity : Entity) =
         let changeValueScopeInner (keyId: StringTokens) scope =
             let metadata = stringManager.GetMetadataForID keyId.lower
             let key = stringManager.GetStringForIDs keyId
@@ -1242,133 +1261,81 @@ type InfoService
         let res = Dictionary<string, ResizeArray<ReferenceDetails>>()
         let lookup = res.GetAlternateLookup<ReadOnlySpan<char>>()
 
-        let addReferenceDetails (s: string) token position isOutgoing referenceLabel referenceType assocType =
+        let addReferenceDetails (s: string) token position (options: Options) referenceType =
             let typename = s.AsSpan().SplitFirst('.')
-            let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
-            if lookup.TryGetValue(typename, &resizeArray) then
-                resizeArray.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
+            if not (isNull onlyType) && not (typename.Equals(onlyType.AsSpan(), StringComparison.Ordinal)) then
                 res
             else
-                let newArr = ResizeArray<ReferenceDetails>(4)
-                newArr.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
-                res.[typename.ToString()] <- newArr
-                res
+                let struct (isOutgoing, referenceLabel, assocType) =
+                    let b, lbl =
+                        match options.referenceDetails with
+                        | Some(b, s) -> b, Some s
+                        | None -> true, None
+                    let at =
+                        match options.typeHint with
+                        | Some(t, _) -> Some t
+                        | None -> None
+                    struct (b, lbl, at)
+                let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
+                if lookup.TryGetValue(typename, &resizeArray) then
+                    resizeArray.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
+                    res
+                else
+                    let newArr = ResizeArray<ReferenceDetails>(4)
+                    newArr.Add(createReferenceDetails token position isOutgoing referenceLabel referenceType assocType)
+                    res.[typename.ToString()] <- newArr
+                    res
 
-        let addReferenceDetailsValue
-            (s: string)
-            typeValue
-            token
-            position
-            isOutgoing
-            referenceLabel
-            referenceType
-            assocType
-            =
+        let addReferenceDetailsValue (s: string) typeValue token position (options: Options) referenceType =
             let typename = s.AsSpan().SplitFirst('.')
-            let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
-            if lookup.TryGetValue(typename, &resizeArray) then
-                resizeArray.Add(
-                    createReferenceDetailsValue
-                        (stringManager.InternIdentifierToken typeValue)
-                        token
-                        position
-                        isOutgoing
-                        referenceLabel
-                        referenceType
-                        assocType
-                )
+            if not (isNull onlyType) && not (typename.Equals(onlyType.AsSpan(), StringComparison.Ordinal)) then
                 res
             else
-                let newArr = ResizeArray<ReferenceDetails>(4)
-                newArr.Add(
-                    createReferenceDetailsValue
-                        (stringManager.InternIdentifierToken typeValue)
-                        token
-                        position
-                        isOutgoing
-                        referenceLabel
-                        referenceType
-                        assocType
-                )
-                res.[typename.ToString()] <- newArr
-                res
-
-        let refMeta (options: Options) =
-            let isOutgoing, referenceLabel =
-                match options.referenceDetails with
-                | Some(b, s) -> b, Some s
-                | None -> true, None
-            let assocType =
-                match options.typeHint with
-                | Some(t, _) -> Some t
-                | None -> None
-            struct (isOutgoing, referenceLabel, assocType)
+                let struct (isOutgoing, referenceLabel, assocType) =
+                    let b, lbl =
+                        match options.referenceDetails with
+                        | Some(b, s) -> b, Some s
+                        | None -> true, None
+                    let at =
+                        match options.typeHint with
+                        | Some(t, _) -> Some t
+                        | None -> None
+                    struct (b, lbl, at)
+                let interned = stringManager.InternIdentifierToken typeValue
+                let mutable resizeArray = Unchecked.defaultof<ResizeArray<ReferenceDetails>>
+                if lookup.TryGetValue(typename, &resizeArray) then
+                    resizeArray.Add(createReferenceDetailsValue interned token position isOutgoing referenceLabel referenceType assocType)
+                    res
+                else
+                    let newArr = ResizeArray<ReferenceDetails>(4)
+                    newArr.Add(createReferenceDetailsValue interned token position isOutgoing referenceLabel referenceType assocType)
+                    res.[typename.ToString()] <- newArr
+                    res
 
         let fLeaf _ (leaf: Leaf) ((field, options): NewRule) =
             match field with
             | LeafRule(_, TypeField(TypeType.Simple t)) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails
-                    t
-                    leaf.ValueId
-                    leaf.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDef
-                    assocType
+                addReferenceDetails t leaf.ValueId leaf.Position options ReferenceType.TypeDef
             | LeafRule(_, TypeField(TypeType.Complex(_, t, _))) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails
-                    t
-                    leaf.ValueId
-                    leaf.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDefFuzzy
-                    assocType
+                addReferenceDetails t leaf.ValueId leaf.Position options ReferenceType.TypeDefFuzzy
             | LeafRule(_, ValueScopeField _) ->
-                let refHint = changeValueScopeInner leaf.ValueId Scopes.defaultContext
-
-                match refHint with
-                | Some(TypeRef(typeName, typeValue)) ->
-                    let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                    addReferenceDetailsValue
-                        typeName
-                        typeValue
-                        leaf.ValueId
-                        leaf.Position
-                        isOutgoing
-                        referenceLabel
-                        ReferenceType.TypeDef
-                        assocType
-                | _ -> res
+                if leaf.Value.IsInt || leaf.Value.IsFloat || leaf.Value.IsBool then
+                    res
+                else
+                    match changeValueScopeInner leaf.ValueId Scopes.defaultContext with
+                    | Some(TypeRef(typeName, typeValue)) ->
+                        addReferenceDetailsValue typeName typeValue leaf.ValueId leaf.Position options ReferenceType.TypeDef
+                    | _ -> res
             | LeafRule(TypeField(TypeType.Simple t), _) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails t leaf.KeyId leaf.Position isOutgoing referenceLabel ReferenceType.TypeDef assocType
+                addReferenceDetails t leaf.KeyId leaf.Position options ReferenceType.TypeDef
             | LeafRule(TypeField(TypeType.Complex(_, t, _)), _) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails
-                    t
-                    leaf.KeyId
-                    leaf.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDefFuzzy
-                    assocType
+                addReferenceDetails t leaf.KeyId leaf.Position options ReferenceType.TypeDefFuzzy
             | _ -> res
 
         let fLeafValue _ (leafvalue: LeafValue) (field, options) =
             match field with
             | LeafValueRule(TypeField(TypeType.Simple t)) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails
-                    t
-                    leafvalue.ValueId
-                    leafvalue.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDef
-                    assocType
+                addReferenceDetails t leafvalue.ValueId leafvalue.Position options ReferenceType.TypeDef
             | _ -> res
 
         let fComment _ _ _ = res
@@ -1376,35 +1343,18 @@ type InfoService
         let fNode _ (node: Node) ((field, options): NewRule) =
             match field with
             | NodeRule(TypeField(TypeType.Simple t), _) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails t node.KeyId node.Position isOutgoing referenceLabel ReferenceType.TypeDef assocType
+                addReferenceDetails t node.KeyId node.Position options ReferenceType.TypeDef
             | NodeRule(TypeField(TypeType.Complex(_, t, _)), _) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                addReferenceDetails
-                    t
-                    node.KeyId
-                    node.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDefFuzzy
-                    assocType
+                addReferenceDetails t node.KeyId node.Position options ReferenceType.TypeDefFuzzy
             | NodeRule(JominiGuiField, _) ->
-                let struct (isOutgoing, referenceLabel, assocType) = refMeta options
-                let typename = "gui_type"
-
-                addReferenceDetails
-                    typename
-                    node.KeyId
-                    node.Position
-                    isOutgoing
-                    referenceLabel
-                    ReferenceType.TypeDef
-                    assocType
+                addReferenceDetails "gui_type" node.KeyId node.Position options ReferenceType.TypeDef
             | _ -> res
 
         let fValueClause _ _ _ = res
 
         fLeaf, fLeafValue, fComment, fNode, fValueClause, res
+
+    let getTypesInEntity () = getTypesInEntityFiltered null
 
     let getDefVarInEntity = //(ctx : Collections.Map<string, (string * range) list>) (entity : Entity) =
         let getVariableFromString (v: string) (s: string) =
@@ -1417,60 +1367,31 @@ type InfoService
             else
                 first.ToString()
 
+        let addVar (m: Collections.Map<string, ResizeArray<string * range>>) (v: string) (raw: string) (pos: range) =
+            let item = (getVariableFromString v raw, pos)
+            match m.TryFind v with
+            | Some arr ->
+                arr.Add item
+                m
+            | None ->
+                let arr = ResizeArray<_>(4)
+                arr.Add item
+                m.Add(v, arr)
+
         let fLeaf (res: Collections.Map<string, ResizeArray<string * range>>) (leaf: Leaf) ((field, _): NewRule) =
             match field with
-            | LeafRule(_, VariableSetField v) ->
-                res
-                |> (fun m ->
-                    m.Add(
-                        v,
-                        (m.TryFind(v)
-                         |> Option.defaultValue (new ResizeArray<_>())
-                         |> (fun i ->
-                             i.Add((getVariableFromString v leaf.ValueText, leaf.Position))
-                             i))
-                    ))
-            | LeafRule(VariableSetField v, _) ->
-                res
-                |> (fun m ->
-                    m.Add(
-                        v,
-                        (m.TryFind(v)
-                         |> Option.defaultValue (new ResizeArray<_>())
-                         |> (fun i ->
-                             i.Add((getVariableFromString v leaf.Key, leaf.Position))
-                             i))
-                    ))
+            | LeafRule(_, VariableSetField v) -> addVar res v leaf.ValueText leaf.Position
+            | LeafRule(VariableSetField v, _) -> addVar res v leaf.Key leaf.Position
             | _ -> res
 
         let fLeafValue (res: Collections.Map<string, ResizeArray<string * range>>) (leafvalue: LeafValue) (field, _) =
             match field with
-            | LeafValueRule(VariableSetField v) ->
-                res
-                |> (fun m ->
-                    m.Add(
-                        v,
-                        (m.TryFind(v)
-                         |> Option.defaultValue (new ResizeArray<_>())
-                         |> (fun i ->
-                             i.Add((getVariableFromString v leafvalue.ValueText, leafvalue.Position))
-                             i))
-                    ))
+            | LeafValueRule(VariableSetField v) -> addVar res v leafvalue.ValueText leafvalue.Position
             | _ -> res
 
         let fNode (res: Collections.Map<string, ResizeArray<string * range>>) (node: Node) ((field, option): NewRule) =
             match field with
-            | NodeRule(VariableSetField v, _) ->
-                res
-                |> (fun m ->
-                    m.Add(
-                        v,
-                        (m.TryFind(v)
-                         |> Option.defaultValue (new ResizeArray<_>())
-                         |> (fun i ->
-                             i.Add((getVariableFromString v node.Key, node.Position))
-                             i))
-                    ))
+            | NodeRule(VariableSetField v, _) -> addVar res v node.Key node.Position
             | _ -> res
 
         let fComment res _ _ = res
@@ -1610,6 +1531,46 @@ type InfoService
 
         // Return tuple matches Compute.fs contract: (types, defvars, effects, triggers, eventtargets)
         (types, defvars, effects, triggers, eventtargets)
+
+    let refreshFolds (onlyType: string) (entity: Entity) =
+        let fLeafTyp, fLeafValueTyp, _, fNodeTyp, _, typesInit = getTypesInEntityFiltered onlyType
+        let fLeafVar, fLeafValueVar, _, fNodeVar, _, defvarsInit = getDefVarInEntity
+        let fLeafScope, fLeafValueScope, _, fNodeScope, _, eventTargetsCtor = getSavedScopesInEntity
+
+        let mutable types = typesInit
+        let mutable defvars = defvarsInit
+        let eventtargets = eventTargetsCtor ()
+
+        let fLeaf (ctx: RuleContext) () (leaf: Leaf) (rule: NewRule) =
+            types <- fLeafTyp types leaf rule
+            defvars <- fLeafVar defvars leaf rule
+            fLeafScope ctx eventtargets leaf rule |> ignore
+
+        let fLeafValue (ctx: RuleContext) () (lv: LeafValue) (rule: NewRule) =
+            types <- fLeafValueTyp types lv rule
+            defvars <- fLeafValueVar defvars lv rule
+            fLeafValueScope ctx eventtargets lv rule |> ignore
+
+        let fNode (ctx: RuleContext) () (node: Node) (rule: NewRule) =
+            types <- fNodeTyp types node rule
+            defvars <- fNodeVar defvars node rule
+            fNodeScope ctx eventtargets node rule |> ignore
+
+        let fComment _ () _ _ = ()
+        let fValueClause c () _ _ = c, ()
+
+        foldCollect
+            depthInfoServiceIter
+            fLeaf
+            fLeafValue
+            fComment
+            (fNodeContextAugmenter fNode)
+            fValueClause
+            ()
+            entity.entity
+            entity.logicalpath
+
+        struct (types, defvars, eventtargets)
 
     let singleFold (fLeaf, fLeafValue, fComment, fNode, fValueClause, ctx) entity =
         foldCollect infoServiceIter fLeaf fLeafValue fComment fNode fValueClause ctx entity.entity entity.logicalpath
@@ -1846,3 +1807,4 @@ type InfoService
         (singleFold getEffectsInEntity entity), (singleFold getTriggersInEntity entity)
 
     member _.BatchFolds(entity: Entity) = allFolds entity
+    member internal _.BatchRefreshFolds(onlyType: string, entity: Entity) = refreshFolds onlyType entity

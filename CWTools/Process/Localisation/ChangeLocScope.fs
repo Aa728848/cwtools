@@ -83,6 +83,21 @@ module ChangeLocScope =
         && key |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')
 
     let createLegacyLocalisationCommandValidator (staticSettings: LegacyLocStaticSettings) =
+        let primaryScopeDict =
+            let d = System.Collections.Generic.Dictionary<string, _>(StringComparer.OrdinalIgnoreCase)
+            for (k, f) in staticSettings.locPrimaryScopes do
+                d.TryAdd(k, f) |> ignore
+            d
+        let staticCommandSet =
+            let s = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            for (c, _) in staticSettings.commands do
+                s.Add c |> ignore
+            s
+        let staticVarCommandSet =
+            let s = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            for c in staticSettings.variableCommands do
+                s.Add c |> ignore
+            s
         fun (dynamicSettings: LegacyLocDynamicsSettings) (source: ScopeContext) (command: string) ->
             let command, res =
                 if staticSettings.questionMarkVariable then
@@ -102,9 +117,9 @@ module ChangeLocScope =
 
             let inner (first: bool, inVariable: bool, context: ScopeContext) (nextKey: string) =
                 let onetooneMatch () =
-                    staticSettings.locPrimaryScopes
-                    |> List.tryFind (fun (k, _) -> k == nextKey)
-                    |> Option.map (fun (_, f) -> (LocContextResult.NewScope(f (context, false) |> fst)))
+                    match primaryScopeDict.TryGetValue nextKey with
+                    | true, f -> Some(LocContextResult.NewScope(f (context, false) |> fst))
+                    | false, _ -> None
 
                 let effectMatch () =
                     staticSettings.scopedLocEffectsMap.TryFind nextKey
@@ -130,33 +145,31 @@ module ChangeLocScope =
 
                 let commandMatch () =
                     // TODO: Add scope checking
-                    let matchedCommand =
-                        staticSettings.commands
-                        |> List.tryFind (fun (c, _) -> c == nextKey)
-                        |> Option.orElse (
-                            dynamicSettings.scriptedLocCommands |> Seq.tryFind (fun (c, _) -> c == nextKey)
-                        )
+                    let hasMatchedCommand =
+                        staticCommandSet.Contains nextKey
+                        || (dynamicSettings.scriptedLocCommands |> Seq.exists (fun (c, _) -> c == nextKey))
 
                     let explicitEventTarget =
                         nextKey.StartsWith("event_target:", StringComparison.OrdinalIgnoreCase)
                         || nextKey.StartsWith("global_event_target:", StringComparison.OrdinalIgnoreCase)
 
                     match
-                        matchedCommand,
+                        hasMatchedCommand,
                         first,
                         staticSettings.parameterVariables
                         && nextKey.StartsWith("parameter:", StringComparison.OrdinalIgnoreCase)
                     with
-                    | Some _, _, _ -> LocContextResult.Found(context.CurrentScope.ToString())
+                    | true, _, _ -> LocContextResult.Found(context.CurrentScope.ToString())
                     | _, _, true -> LocContextResult.Found(context.CurrentScope.ToString())
-                    | None, false, false ->
-                        let firstPart = nextKey.Split('@').[0]
+                    | false, false, false ->
+                        let atIdx = nextKey.IndexOf('@')
+                        let firstPart = if atIdx >= 0 then nextKey.Substring(0, atIdx) else nextKey
 
                         match staticSettings.usesVariableCommands, dynamicSettings.setVariables.Contains firstPart with
                         | true, true -> LocContextResult.Found(context.CurrentScope.ToString())
                         | false, true -> LocContextResult.VariableScope context
                         | _, false -> LocNotFound nextKey
-                    | None, true, false ->
+                    | false, true, false ->
                         // TODO: Add scope push
                         match
                             explicitEventTarget
@@ -169,9 +182,10 @@ module ChangeLocScope =
                         | false -> LocNotFound nextKey
 
                 let variableCommandMatch () =
-                    match staticSettings.variableCommands |> List.tryFind (fun c -> c == nextKey) with
-                    | Some _ -> LocContextResult.Found "variable"
-                    | None -> LocNotFound nextKey
+                    if staticVarCommandSet.Contains nextKey then
+                        LocContextResult.Found "variable"
+                    else
+                        LocNotFound nextKey
 
                 if inVariable then
                     variableCommandMatch ()
@@ -180,10 +194,10 @@ module ChangeLocScope =
                     | Some res -> res
                     | None ->
                         match commandMatch () with
-                        | LocNotFound _ when nextKey.StartsWith "'" -> LocContextResult.Found "concept"
+                        | LocNotFound _ when nextKey.Length > 0 && nextKey.[0] = '\'' -> LocContextResult.Found "concept"
                         | LocNotFound _ when
                             nextKey.Length > 0
-                            && (nextKey.Contains "_" || System.Char.IsLower(nextKey.[0]))
+                            && (nextKey.IndexOf('_') >= 0 || System.Char.IsLower(nextKey.[0]))
                             -> LocContextResult.Found "variable_fallback"
                         // The leading segment of a chain names a scope, an event
                         // target, or a database entry rather than a command, and no

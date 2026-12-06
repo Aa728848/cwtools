@@ -257,24 +257,66 @@ type LocalisationManager<'T when 'T :> ComputedData>
             if activeDeltaCursor = Some cursor then activeDeltaCursor <- None)
 
     let updateAllLocalisationSources () =
-        localisationAPIMap <-
-            let allLocs =
-                resources.GetResources()
-                |> List.choose (function
-                    | FileWithContentResource(_, e) -> Some e
-                    | _ -> None)
-                // Keep API creation deterministic; parallel enumeration can
-                // surface platform-dependent parser failures during startup.
-                |> Seq.choose parseLocFile
-                |> Seq.collect id
+        let fileResources =
+            resources.GetResources()
+            |> List.choose (function
+                | FileWithContentResource(_, e) -> Some e
+                | _ -> None)
+            |> Array.ofList
 
-            allLocs |> Map.ofSeq
+        let parsed = Array.zeroCreate<((string * Lang) * struct (bool * ILocalisationAPI)) array option> fileResources.Length
+
+        if fileResources.Length <= 4 then
+            for i = 0 to fileResources.Length - 1 do
+                parsed.[i] <- parseLocFile fileResources.[i]
+        else
+            System.Threading.Tasks.Parallel.For(
+                0,
+                fileResources.Length,
+                fun i -> parsed.[i] <- parseLocFile fileResources.[i]
+            )
+            |> ignore
+
+        localisationAPIMap <-
+            seq {
+                for i = 0 to parsed.Length - 1 do
+                    match parsed.[i] with
+                    | Some items ->
+                        for j = 0 to items.Length - 1 do
+                            yield items.[j]
+                    | None -> ()
+            }
+            |> Map.ofSeq
 
         duplicateLocalisationKeyCounts.Clear()
         localisationKeySets <- Map.empty
         taggedKeySets.Clear()
         for struct (_, api) in localisationAPIMap.Values do
-            addKeys api.GetLang api.GetKeys
+            let lang = api.GetLang
+            let keys = api.GetKeys
+            if keys.Length > 0 then
+                let tagged =
+                    match taggedKeySets.TryGetValue lang with
+                    | true, existing -> existing
+                    | false, _ ->
+                        let created = LocKeySet(StringComparer.Ordinal)
+                        taggedKeySets.Add(lang, created)
+                        created
+                let mutable duplicateCounts: Dictionary<string, int> | null = null
+                for k = 0 to keys.Length - 1 do
+                    let key = keys.[k]
+                    if not (tagged.Add key) then
+                        if isNull duplicateCounts then
+                            duplicateCounts <- duplicateKeyCountMap lang
+                        match duplicateCounts.TryGetValue key with
+                        | true, count -> duplicateCounts.[key] <- count + 1
+                        | false, _ -> duplicateCounts.Add(key, 2)
+
+        let mutable keySets = Map.empty
+        for kv in taggedKeySets do
+            if kv.Value.Count > 0 then
+                keySets <- Map.add kv.Key (Set.ofSeq kv.Value) keySets
+        localisationKeySets <- keySets
         publishLocalisationKeys ()
 
     let updateLocalisationSourceForPath

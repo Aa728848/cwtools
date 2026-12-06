@@ -14,7 +14,10 @@ module ScriptedVariableResolution =
     open System.Text.RegularExpressions
 
     let isArithmeticExpr (s: string) =
-        s.StartsWith("@[") || s.StartsWith(@"@\[")
+        not (isNull s)
+        && s.Length >= 2
+        && s.[0] = '@'
+        && (s.[1] = '[' || (s.Length >= 3 && s.[1] = '\\' && s.[2] = '['))
 
     let private embeddedScriptedVariablePattern =
         Regex(@"@[A-Za-z0-9_.:-]+", RegexOptions.Compiled)
@@ -23,7 +26,7 @@ module ScriptedVariableResolution =
         value.IndexOfAny([| ' '; '\t'; '\r'; '\n'; '{'; '}'; '=' |]) < 0
 
     let resolveEmbeddedScriptedVariables (variableValues: Map<string, string>) (variable: string) =
-        if not (variable.StartsWith("@")) || isArithmeticExpr variable || variable.Length <= 1 then
+        if String.IsNullOrEmpty variable || variable.Length <= 1 || variable.[0] <> '@' || isArithmeticExpr variable then
             variable
         else
             let replaceOnce (text: string) =
@@ -908,7 +911,7 @@ module ValidationCore =
     //     sev, pos, key.Length, s
 
     [<AbstractClass; Sealed>]
-    type private FastInvalidId() =
+    type internal FastInvalidId() =
         static let mutable nextThreadTag = 0L
 
         [<System.ThreadStatic; DefaultValue>]
@@ -938,7 +941,7 @@ module ValidationCore =
                 byte (tag >>> 56)
             )
 
-    let inline private nextInvalidId () = FastInvalidId.Next()
+    let internal nextInvalidId () = FastInvalidId.Next()
 
     let (<&>) f1 f2 x =
         match f1 x, f2 x with

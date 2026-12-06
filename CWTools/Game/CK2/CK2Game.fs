@@ -31,19 +31,7 @@ module CK2GameFunctions =
     type GameObject = GameObject<ComputedData, CK2Lookup>
 
     let createLocDynamicSettings (lookup: Lookup) =
-        let eventtargets =
-            (lookup.varDefInfo.TryFind "event_target"
-             |> Option.defaultValue [||]
-             |> Array.map (fun (s, _) -> s, scopeManager.AnyScope))
-
-        let definedvars =
-            (lookup.varDefInfo.TryFind "variable"
-             |> Option.defaultValue [||]
-             |> Array.map fst)
-
-        { scriptedLocCommands = lookup.scriptedLoc |> Array.map (fun s -> s, [ scopeManager.AnyScope ])
-          eventTargets = eventtargets
-          setVariables = definedvars |> IgnoreCaseStringSet }
+        StandardGameInit.createBasicLocDynamicSettings lookup
 
     let updateScriptedLoc (game: GameObject) =
         let rawLocs =
@@ -325,132 +313,37 @@ module CK2GameFunctions =
             cachedRuleMetadata
 
     let initGame (setupSettings: CK2Settings) =
-        let validationSettings =
-            { validators = CWTools.Validation.ValidationCore.toLocalStructureValidators [ validateIfWithNoEffect, "ifnoeffect" ]
-              globalValidators = []
-              dynamicValidators = []
-              experimentalValidators = []
-              heavyExperimentalValidators = []
-              experimental = false
-              fileValidators = []
-              globalFileValidators = []
-              lookupValidators = []
-              globalLookupValidators = commonValidationRules
-              lookupFileValidators = []
-              scriptedParamsValidators = []
-              useRules = true
-              debugRulesOnly = false
-              localisationValidators = [] }
-
         let embeddedSettings =
-            match setupSettings.embedded with
-            | FromConfig(ef, crd) ->
-                createEmbeddedSettings
-                    ef
-                    crd
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    None
-            | Metadata cmd ->
-                createEmbeddedSettings
-                    []
-                    []
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    (Some cmd)
-            | ManualSettings e -> e
+            StandardGameInit.resolveEmbedded setupSettings createEmbeddedSettings
+            |> StandardGameInit.normalizeLegacyEmbedded
+        let validationSettings =
+            StandardGameInit.mkValidationSettings [ validateIfWithNoEffect, "ifnoeffect" ] commonValidationRules [] false
+        let locDataTypes = StandardGameInit.legacyLocDataTypes embeddedSettings
 
-        let settings =
-            { rootDirectories = setupSettings.rootDirectories
-              excludeGlobPatterns = setupSettings.excludeGlobPatterns
-              embedded = embeddedSettings
-              GameSettings.rules = setupSettings.rules
-              validation = setupSettings.validation
-              scriptFolders = setupSettings.scriptFolders
-              modFilter = setupSettings.modFilter
-              initialLookup = CK2Lookup()
-              maxFileSize = setupSettings.maxFileSize
-              enableInlineScripts = false }
-
-        if scopeManager.Initialized |> not then
-            eprintfn "%A has no scopes" (settings.rootDirectories |> Array.head)
-        else
-            ()
-
-        let locSettings =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(l, v, links) ->
-                    (if l.Length = 0 then
-                         Legacy([], [], [])
-                     else
-                         Legacy(l, v, links))
-                | _ -> Legacy([], [], [])
-
-        let settings =
-            { settings with
-                embedded =
-                    { settings.embedded with
-                        localisationCommands = locSettings }
-                initialLookup = CK2Lookup() }
-
-        let legacyLocDataTypes =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(c, v, links) -> (c, v, links)
-                | _ -> ([], [], [])
-
-        let processLocalisationFunction lookup =
-            (createLocalisationFunctions CK2.locStaticSettings createLocDynamicSettings legacyLocDataTypes lookup)
-
-        let rulesManagerSettings =
-            { rulesSettings = settings.rules
-              useFormulas = false
-              stellarisScopeTriggers = false
-              parseScope = scopeManager.ParseScope()
-              allScopes = scopeManager.AllScopes
-              anyScope = scopeManager.AnyScope
-              scopeGroups = scopeManager.ScopeGroups
-              changeScope = changeScope
-              scopeContextOverride = fun _ _ -> None
-              defaultContext = defaultContext
-              defaultLang = CK2 CK2Lang.Default
-              oneToOneScopesNames = oneToOneScopesNames
-              loadConfigRulesHook = loadConfigRulesHook
-              refreshConfigBeforeFirstTypesHook = refreshConfigBeforeFirstTypesHook
-              refreshConfigAfterFirstTypesHook = refreshConfigAfterFirstTypesHook
-              refreshConfigAfterVarDefHook = refreshConfigAfterVarDefHook
-              locFunctions = processLocalisationFunction }
-
-        let game =
-            GameObject.CreateGame
-                ((settings,
-                  "crusader kings ii",
-                  scriptFolders,
-                  Compute.computeCK2Data,
-                  Compute.computeCK2DataUpdate,
-                  (CK2LocalisationService >> (fun f -> f :> ILocalisationAPICreator)),
-                  processLocalisationFunction,
-                  defaultContext,
-                  noneContext,
-                  Encoding.UTF8,
-                  Encoding.GetEncoding(1252),
-                  validationSettings,
-                  Hooks.globalLocalisation,
-                  (fun _ _ -> ()),
-                  ".csv",
-                  rulesManagerSettings,
-                  setupSettings.debugSettings))
-                afterInit
-
-        let defaultLang =
-            settings.validation.langs
-            |> Array.tryHead
-            |> Option.defaultValue (CK2 CK2Lang.English)
-
-        (game, defaultLang)
+        StandardGameInit.createGameAndLang
+            setupSettings
+            embeddedSettings
+            validationSettings
+            CK2Lookup
+            "crusader kings ii"
+            scriptFolders
+            Compute.computeCK2Data
+            Compute.computeCK2DataUpdate
+            (CK2LocalisationService >> (fun f -> f :> ILocalisationAPICreator))
+            (createLocalisationFunctions CK2.locStaticSettings createLocDynamicSettings locDataTypes)
+            false
+            changeScope
+            defaultContext
+            noneContext
+            (CK2 CK2Lang.Default)
+            (CK2 CK2Lang.English)
+            oneToOneScopesNames
+            loadConfigRulesHook
+            refreshConfigBeforeFirstTypesHook
+            refreshConfigAfterFirstTypesHook
+            refreshConfigAfterVarDefHook
+            ".csv"
+            afterInit
 
 open CK2GameFunctions
 

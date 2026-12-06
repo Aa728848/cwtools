@@ -172,3 +172,165 @@ type CWToolsGameBase<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
     interface ISemanticDeltaProvider with
         member _.SemanticSignatureForFile filepath = game.SemanticSignatureForFile filepath
+
+/// Shared initialization helpers used by Jomini, Custom, IR, VIC2, CK2, EU4, and HOI4 games
+/// to eliminate copy-pasted GameSettings / ValidationSettings / RulesManagerSettings boilerplate.
+module internal StandardGameInit =
+    open System.Text
+    open CWTools.Localisation
+    open CWTools.Process.Scopes
+    open CWTools.Rules
+
+    let resolveEmbedded
+        (setupSettings: GameSetupSettings<'L>)
+        (createEmbedded:
+            (string * string) list
+                -> (Resource * Entity) list
+                -> (string * string) list
+                -> CachedRuleMetadata option
+                -> EmbeddedSettings)
+        =
+        let ruleFiles () =
+            setupSettings.rules |> Option.map (fun r -> r.ruleFiles) |> Option.defaultValue []
+
+        match setupSettings.embedded with
+        | FromConfig(ef, crd) -> createEmbedded ef crd (ruleFiles ()) None
+        | Metadata cmd -> createEmbedded [] [] (ruleFiles ()) (Some cmd)
+        | ManualSettings e -> e
+
+    let mkValidationSettings localValidators globalLookupValidators scriptedParamsValidators experimental =
+        { validators = CWTools.Validation.ValidationCore.toLocalStructureValidators localValidators
+          globalValidators = []
+          dynamicValidators = []
+          experimentalValidators = []
+          heavyExperimentalValidators = []
+          experimental = experimental
+          fileValidators = []
+          globalFileValidators = []
+          lookupValidators = []
+          globalLookupValidators = globalLookupValidators
+          lookupFileValidators = []
+          scriptedParamsValidators = scriptedParamsValidators
+          useRules = true
+          debugRulesOnly = false
+          localisationValidators = [] }
+
+    let normalizeLegacyEmbedded (embedded: EmbeddedSettings) =
+        let locSettings =
+            match embedded.localisationCommands with
+            | Legacy(l, v, links) -> if l.Length = 0 then Legacy([], [], []) else Legacy(l, v, links)
+            | _ -> Legacy([], [], [])
+
+        { embedded with localisationCommands = locSettings }
+
+    let legacyLocDataTypes (embedded: EmbeddedSettings) =
+        match embedded.localisationCommands with
+        | Legacy(c, v, links) -> (c, v, links)
+        | _ -> ([], [], [])
+
+    let jominiLocDataTypes (embedded: EmbeddedSettings) =
+        match embedded.localisationCommands with
+        | Jomini dts -> Some dts
+        | _ -> None
+
+    let createBasicLocDynamicSettings (lookup: Lookup) : CWTools.Process.Localisation.LegacyLocDynamicsSettings =
+        let eventtargets =
+            lookup.varDefInfo.TryFind "event_target"
+            |> Option.defaultValue [||]
+            |> Array.map (fun (s, _) -> s, scopeManager.AnyScope)
+
+        let definedvars =
+            lookup.varDefInfo.TryFind "variable"
+            |> Option.defaultValue [||]
+            |> Array.map fst
+
+        { scriptedLocCommands = lookup.scriptedLoc |> Array.map (fun s -> s, [ scopeManager.AnyScope ])
+          eventTargets = eventtargets
+          setVariables = definedvars |> CWTools.Utilities.Utils2.IgnoreCaseStringSet }
+
+    let createGameAndLang<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
+        (setupSettings: GameSetupSettings<'L>)
+        embeddedSettings
+        validationSettings
+        (createLookup: unit -> 'L)
+        gameName
+        scriptFolders
+        computeData
+        computeDataUpdate
+        localisationService
+        processLocalisationFunction
+        useFormulas
+        changeScope
+        defaultContext
+        noneContext
+        rulesDefaultLang
+        fallbackDefaultLang
+        oneToOneScopesNames
+        loadConfigRulesHook
+        refreshConfigBeforeFirstTypesHook
+        refreshConfigAfterFirstTypesHook
+        refreshConfigAfterVarDefHook
+        locExtension
+        afterInit
+        =
+        if scopeManager.Initialized |> not then
+            eprintfn "%A has no scopes" (setupSettings.rootDirectories |> Array.head)
+
+        let settings: GameSettings<'L> =
+            { rootDirectories = setupSettings.rootDirectories
+              excludeGlobPatterns = setupSettings.excludeGlobPatterns
+              embedded = embeddedSettings
+              GameSettings.rules = setupSettings.rules
+              validation = setupSettings.validation
+              scriptFolders = setupSettings.scriptFolders
+              modFilter = setupSettings.modFilter
+              initialLookup = createLookup ()
+              maxFileSize = setupSettings.maxFileSize
+              enableInlineScripts = false }
+
+        let rulesManagerSettings: RuleManagerSettings<'T, 'L> =
+            { rulesSettings = settings.rules
+              useFormulas = useFormulas
+              stellarisScopeTriggers = false
+              parseScope = scopeManager.ParseScope()
+              allScopes = scopeManager.AllScopes
+              anyScope = scopeManager.AnyScope
+              scopeGroups = scopeManager.ScopeGroups
+              changeScope = changeScope
+              scopeContextOverride = fun _ _ -> None
+              defaultContext = defaultContext
+              defaultLang = rulesDefaultLang
+              oneToOneScopesNames = oneToOneScopesNames
+              loadConfigRulesHook = loadConfigRulesHook
+              refreshConfigBeforeFirstTypesHook = refreshConfigBeforeFirstTypesHook
+              refreshConfigAfterFirstTypesHook = refreshConfigAfterFirstTypesHook
+              refreshConfigAfterVarDefHook = refreshConfigAfterVarDefHook
+              locFunctions = fun (l: 'L) -> processLocalisationFunction (l :> Lookup) }
+
+        let game =
+            GameObject<'T, 'L>.CreateGame
+                ((settings,
+                  gameName,
+                  scriptFolders,
+                  computeData,
+                  computeDataUpdate,
+                  localisationService,
+                  processLocalisationFunction,
+                  defaultContext,
+                  noneContext,
+                  Encoding.UTF8,
+                  Encoding.GetEncoding(1252),
+                  validationSettings,
+                  Hooks.globalLocalisation,
+                  (fun _ _ -> ()),
+                  locExtension,
+                  rulesManagerSettings,
+                  setupSettings.debugSettings))
+                afterInit
+
+        let defaultLang =
+            settings.validation.langs
+            |> Array.tryHead
+            |> Option.defaultValue fallbackDefaultLang
+
+        (game, defaultLang)

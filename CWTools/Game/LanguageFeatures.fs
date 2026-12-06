@@ -490,6 +490,8 @@ module LanguageFeatures =
                         | '}' -> depth <- max 0 (depth - 1)
                         | _ -> ()
                     i <- i + 1
+                // Split('\n') consumed the newline; an escape before EOF/newline cannot carry to the next line.
+                escaped <- false
 
         depth
 
@@ -618,7 +620,8 @@ module LanguageFeatures =
             |> Array.mapi (fun i s ->
                 if i = currentLineIdx then
                     log (sprintf "%s" s)
-                    let s = s.Insert(pos.Column, magicCharString) in
+                    let safeCol = pos.Column |> max 0 |> min s.Length
+                    let s = s.Insert(safeCol, magicCharString) in
                     log (sprintf "%s" s)
                     s
                 else

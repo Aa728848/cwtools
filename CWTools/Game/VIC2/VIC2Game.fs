@@ -26,19 +26,7 @@ module VIC2GameFunctions =
     type GameObject = GameObject<VIC2ComputedData, VIC2Lookup>
 
     let createLocDynamicSettings (lookup: Lookup) =
-        let eventtargets =
-            (lookup.varDefInfo.TryFind "event_target"
-             |> Option.defaultValue [||]
-             |> Array.map fst)
-
-        let definedvars =
-            (lookup.varDefInfo.TryFind "variable"
-             |> Option.defaultValue [||]
-             |> Array.map fst)
-
-        { scriptedLocCommands = lookup.scriptedLoc |> Array.map (fun s -> s, [ scopeManager.AnyScope ])
-          eventTargets = eventtargets |> Array.map (fun s -> s, scopeManager.AnyScope)
-          setVariables = definedvars |> IgnoreCaseStringSet }
+        StandardGameInit.createBasicLocDynamicSettings lookup
 
 
     let updateModifiers (game: GameObject) =
@@ -82,132 +70,37 @@ module VIC2GameFunctions =
             cachedRuleMetadata
 
     let initGame (setupSettings: VIC2Settings) =
-        let validationSettings =
-            { validators = CWTools.Validation.ValidationCore.toLocalStructureValidators [ validateIfWithNoEffect, "ifnoeffect" ]
-              globalValidators = []
-              dynamicValidators = []
-              experimentalValidators = []
-              heavyExperimentalValidators = []
-              experimental = false
-              fileValidators = []
-              globalFileValidators = []
-              lookupValidators = []
-              globalLookupValidators = commonValidationRules
-              lookupFileValidators = []
-              scriptedParamsValidators = []
-              useRules = true
-              debugRulesOnly = false
-              localisationValidators = [] }
-
         let embeddedSettings =
-            match setupSettings.embedded with
-            | FromConfig(ef, crd) ->
-                createEmbeddedSettings
-                    ef
-                    crd
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    None
-            | Metadata cmd ->
-                createEmbeddedSettings
-                    []
-                    []
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    (Some cmd)
-            | ManualSettings e -> e
+            StandardGameInit.resolveEmbedded setupSettings createEmbeddedSettings
+            |> StandardGameInit.normalizeLegacyEmbedded
+        let validationSettings =
+            StandardGameInit.mkValidationSettings [ validateIfWithNoEffect, "ifnoeffect" ] commonValidationRules [] false
+        let locDataTypes = StandardGameInit.legacyLocDataTypes embeddedSettings
 
-        let settings =
-            { rootDirectories = setupSettings.rootDirectories
-              excludeGlobPatterns = setupSettings.excludeGlobPatterns
-              embedded = embeddedSettings
-              GameSettings.rules = setupSettings.rules
-              validation = setupSettings.validation
-              scriptFolders = setupSettings.scriptFolders
-              modFilter = setupSettings.modFilter
-              initialLookup = VIC2Lookup()
-              maxFileSize = setupSettings.maxFileSize
-              enableInlineScripts = false }
-
-        if scopeManager.Initialized |> not then
-            eprintfn "%A has no scopes" (settings.rootDirectories |> Array.head)
-        else
-            ()
-
-        let locSettings =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(l, v, links) ->
-                    (if l.Length = 0 then
-                         Legacy([], [], [])
-                     else
-                         Legacy(l, v, links))
-                | _ -> Legacy([], [], [])
-
-        let settings =
-            { settings with
-                embedded =
-                    { settings.embedded with
-                        localisationCommands = locSettings }
-                initialLookup = VIC2Lookup() }
-
-        let legacyLocDataTypes =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(c, v, links) -> (c, v, links)
-                | _ -> ([], [], [])
-
-        let processLocalisationFunction lookup =
-            (createLocalisationFunctions VIC2.locStaticSettings createLocDynamicSettings legacyLocDataTypes lookup)
-
-        let rulesManagerSettings =
-            { rulesSettings = settings.rules
-              useFormulas = false
-              stellarisScopeTriggers = false
-              parseScope = scopeManager.ParseScope()
-              allScopes = scopeManager.AllScopes
-              anyScope = scopeManager.AnyScope
-              scopeGroups = scopeManager.ScopeGroups
-              changeScope = changeScope
-              scopeContextOverride = fun _ _ -> None
-              defaultContext = defaultContext
-              defaultLang = VIC2 VIC2Lang.English
-              oneToOneScopesNames = oneToOneScopesNames
-              loadConfigRulesHook = Hooks.loadConfigRulesHook
-              refreshConfigBeforeFirstTypesHook = refreshConfigBeforeFirstTypesHook
-              refreshConfigAfterFirstTypesHook = Hooks.refreshConfigAfterFirstTypesHook false
-              refreshConfigAfterVarDefHook = Hooks.refreshConfigAfterVarDefHook false
-              locFunctions = processLocalisationFunction }
-
-        let game =
-            GameObject<VIC2ComputedData, VIC2Lookup>.CreateGame
-                ((settings,
-                  "victoria 2",
-                  scriptFolders,
-                  Compute.computeVIC2Data,
-                  Compute.computeVIC2DataUpdate,
-                  (VIC2LocalisationService >> (fun f -> f :> ILocalisationAPICreator)),
-                  processLocalisationFunction,
-                  defaultContext,
-                  noneContext,
-                  Encoding.UTF8,
-                  Encoding.GetEncoding(1252),
-                  validationSettings,
-                  Hooks.globalLocalisation,
-                  (fun _ _ -> ()),
-                  ".yml",
-                  rulesManagerSettings,
-                  setupSettings.debugSettings))
-                afterInit
-
-        let defaultLang =
-            settings.validation.langs
-            |> Array.tryHead
-            |> Option.defaultValue (VIC2 VIC2Lang.English)
-
-        (game, defaultLang)
+        StandardGameInit.createGameAndLang
+            setupSettings
+            embeddedSettings
+            validationSettings
+            VIC2Lookup
+            "victoria 2"
+            scriptFolders
+            Compute.computeVIC2Data
+            Compute.computeVIC2DataUpdate
+            (VIC2LocalisationService >> (fun f -> f :> ILocalisationAPICreator))
+            (createLocalisationFunctions VIC2.locStaticSettings createLocDynamicSettings locDataTypes)
+            false
+            changeScope
+            defaultContext
+            noneContext
+            (VIC2 VIC2Lang.English)
+            (VIC2 VIC2Lang.English)
+            oneToOneScopesNames
+            Hooks.loadConfigRulesHook
+            refreshConfigBeforeFirstTypesHook
+            (Hooks.refreshConfigAfterFirstTypesHook false)
+            (Hooks.refreshConfigAfterVarDefHook false)
+            ".yml"
+            afterInit
 
 open VIC2GameFunctions
 

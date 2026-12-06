@@ -277,13 +277,58 @@ module PdxShaderProject =
                 blankNonNewline (i + 1)
                 i <- i + 2
                 let mutable doneHlsl = false
+                let mutable hlslBracketDepth = 0
+                let mutable hlslInString = false
 
                 while i < chars.Length && not doneHlsl do
-                    if i + 1 < chars.Length && chars[i] = ']' && chars[i + 1] = ']' then
+                    if hlslInString then
+                        if chars[i] = '\\' && i + 1 < chars.Length then
+                            blankNonNewline i
+                            blankNonNewline (i + 1)
+                            i <- i + 2
+                        elif chars[i] = '"' then
+                            hlslInString <- false
+                            blankNonNewline i
+                            i <- i + 1
+                        elif chars[i] = '\r' || chars[i] = '\n' then
+                            hlslInString <- false
+                            i <- i + 1
+                        else
+                            blankNonNewline i
+                            i <- i + 1
+                    elif i + 1 < chars.Length && chars[i] = '/' && chars[i + 1] = '/' then
+                        i <- blankUntilLineEnd i
+                    elif i + 1 < chars.Length && chars[i] = '/' && chars[i + 1] = '*' then
+                        blankNonNewline i
+                        blankNonNewline (i + 1)
+                        i <- i + 2
+                        let mutable doneInner = false
+                        while i < chars.Length && not doneInner do
+                            if i + 1 < chars.Length && chars[i] = '*' && chars[i + 1] = '/' then
+                                blankNonNewline i
+                                blankNonNewline (i + 1)
+                                i <- i + 2
+                                doneInner <- true
+                            else
+                                blankNonNewline i
+                                i <- i + 1
+                    elif chars[i] = '"' then
+                        hlslInString <- true
+                        blankNonNewline i
+                        i <- i + 1
+                    elif hlslBracketDepth = 0 && i + 1 < chars.Length && chars[i] = ']' && chars[i + 1] = ']' then
                         blankNonNewline i
                         blankNonNewline (i + 1)
                         i <- i + 2
                         doneHlsl <- true
+                    elif chars[i] = '[' then
+                        hlslBracketDepth <- hlslBracketDepth + 1
+                        blankNonNewline i
+                        i <- i + 1
+                    elif chars[i] = ']' && hlslBracketDepth > 0 then
+                        hlslBracketDepth <- hlslBracketDepth - 1
+                        blankNonNewline i
+                        i <- i + 1
                     else
                         blankNonNewline i
                         i <- i + 1

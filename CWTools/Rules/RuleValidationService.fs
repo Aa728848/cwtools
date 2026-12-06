@@ -200,7 +200,7 @@ type RuleValidationService
                 let unquoted = original.Trim('"')
 
                 Invalid(
-                    Guid.NewGuid(),
+                    nextInvalidId (),
                     [ inv
                         (ErrorCodes.CustomError
                             $"Quoted value %s{original} is not allowed here; use %s{unquoted} instead"
@@ -996,7 +996,7 @@ type RuleValidationService
                   OK
               else
                   Invalid(
-                      Guid.NewGuid(),
+                      nextInvalidId (),
                       [ inv (ErrorCodes.CustomError "This value is expected to be quoted" Severity.Error) leafvalue ]
                   ))
         <&&> checkForbiddenQuotedValues severity options leafvalue.ValueId leafvalue
@@ -1025,7 +1025,7 @@ type RuleValidationService
                              OK
                          else
                              Invalid(
-                                 Guid.NewGuid(),
+                                 nextInvalidId (),
                                  [ inv
                                        (ErrorCodes.ConfigRulesRuleWrongScope
                                            (s.ToString())
@@ -1037,7 +1037,7 @@ type RuleValidationService
                           OK
                       else
                           Invalid(
-                              Guid.NewGuid(),
+                              nextInvalidId (),
                               [ inv (ErrorCodes.CustomError "This value is expected to be quoted" Severity.Error) leaf ]
                           ))
                 <&&> checkForbiddenQuotedValues severity options leaf.ValueId leaf
@@ -1139,7 +1139,7 @@ type RuleValidationService
                          OK
                      else
                          Invalid(
-                             Guid.NewGuid(),
+                             nextInvalidId (),
                              [ inv
                                    (ErrorCodes.ConfigRulesRuleWrongScope
                                        (s.ToString())
@@ -1234,7 +1234,7 @@ type RuleValidationService
                                   message = x.message })
                         ) }
 
-            oldErrors <&&> Invalid(Guid.NewGuid(), markerError :: updatedErrors)
+            oldErrors <&&> Invalid(nextInvalidId (), markerError :: updatedErrors)
 
     and applyValueClauseRule
         (enforceCardinality: bool)
@@ -1304,7 +1304,7 @@ type RuleValidationService
                      OK
                  else
                      Invalid(
-                         Guid.NewGuid(),
+                         nextInvalidId (),
                          [ inv
                                (ErrorCodes.ConfigRulesRuleWrongScope
                                    (s.ToString())
@@ -1463,7 +1463,7 @@ type RuleValidationService
                                     | _ -> Severity.Warning
 
                                 Invalid(
-                                    Guid.NewGuid(),
+                                    nextInvalidId (),
                                     [ inv
                                           (ErrorCodes.ObsoleteTypeKey
                                               $"%s{filterKey} is an obsolete %s{typedef.name} key: %s{message}"
@@ -1493,7 +1493,7 @@ type RuleValidationService
                                                     Severity.Error
 
                                             Invalid(
-                                                Guid.NewGuid(),
+                                                nextInvalidId (),
                                                 [ inv
                                                       (ErrorCodes.ConfigRulesUnknownTypeKey
                                                           $"%s{filterKey} is not a known %s{typedef.name} key; this definition will never be used by the game%s{suggestion}"
@@ -1506,7 +1506,7 @@ type RuleValidationService
                                             match NameSuggestion.suggestClosest filterKey knownKeys with
                                             | Some closest ->
                                                 Invalid(
-                                                    Guid.NewGuid(),
+                                                    nextInvalidId (),
                                                     [ inv
                                                           (ErrorCodes.ConfigRulesUnknownTypeKey
                                                               $"%s{filterKey} is not a known %s{typedef.name} key (did you mean '%s{closest}'?)"

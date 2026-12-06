@@ -801,9 +801,6 @@ type ResourceManager<'T when 'T :> ComputedData>
     let inlinePathDefaultPattern =
         System.Text.RegularExpressions.Regex(@"\$[^$|]+\|[^$]*\$", System.Text.RegularExpressions.RegexOptions.Compiled)
 
-    let inlineSimpleParameterPattern =
-        System.Text.RegularExpressions.Regex(@"\$([^$|]+)\$", System.Text.RegularExpressions.RegexOptions.Compiled)
-
     let inlineArithmeticExpressionPattern =
         System.Text.RegularExpressions.Regex(@"@\[\s*(.*?)\s*\]", System.Text.RegularExpressions.RegexOptions.Compiled)
 
@@ -814,51 +811,30 @@ type ResourceManager<'T when 'T :> ComputedData>
     let normalizeInlineParameterKey (key: string) =
         key.Trim().Trim('$') |> inlineParameterName
 
-    let createInlineParameterReplacer (parameters: (string * string) seq) =
-        let values =
-            parameters
-            |> Seq.choose (fun (key, value) ->
-                let name = normalizeInlineParameterKey key
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofSeq
+    let buildInlineParamDict (parameters: (string * string) seq) =
+        let values = Dictionary<string, string>(StringComparer.Ordinal)
+        for (key, value) in parameters do
+            let name = normalizeInlineParameterKey key
+            if not (String.IsNullOrWhiteSpace name) then
+                values.[name] <- value
+        values
 
-        fun (text: string) ->
-            if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
-                text
-            else
-                inlineParameterPattern.Replace(
-                    text,
-                    System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                        let name = m.Groups.[1].Value
-                        match values |> Map.tryFind name with
-                        | Some value -> value
-                        | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                        | None -> m.Value)
-                )
+    let createInlineParameterReplacer (parameters: (string * string) seq) =
+        let values = buildInlineParamDict parameters
+        if values.Count = 0 then
+            fun (text: string) ->
+                if String.IsNullOrEmpty text || text.IndexOf('|') < 0 || text.IndexOf('$') < 0 then text
+                else ParameterSubstitution.replace values true text
+        else
+            fun (text: string) -> ParameterSubstitution.replace values true text
 
     let replaceInlineParameters (parameters: (string * string) seq) (text: string) =
         (createInlineParameterReplacer parameters) text
 
     let createInlineParameterReplacerWithoutDefaults (parameters: (string * string) seq) =
-        let values =
-            parameters
-            |> Seq.choose (fun (key, value) ->
-                let name = normalizeInlineParameterKey key
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofSeq
-
-        fun (text: string) ->
-            if String.IsNullOrEmpty text || text.IndexOf('$') < 0 then
-                text
-            else
-                inlineSimpleParameterPattern.Replace(
-                    text,
-                    System.Text.RegularExpressions.MatchEvaluator(fun m ->
-                        let name = m.Groups.[1].Value
-                        match values |> Map.tryFind name with
-                        | Some value -> value
-                        | None -> m.Value)
-                )
+        let values = buildInlineParamDict parameters
+        if values.Count = 0 then id
+        else fun (text: string) -> ParameterSubstitution.replace values false text
 
     let replaceInlineParametersWithoutDefaults (parameters: (string * string) seq) (text: string) =
         (createInlineParameterReplacerWithoutDefaults parameters) text
@@ -1238,18 +1214,25 @@ type ResourceManager<'T when 'T :> ComputedData>
         let scriptKeyId = StringResource.stringManager.InternIdentifierToken "script"
         let scriptKeyIdLower = scriptKeyId.lower
 
-        // 性能优化：快速判断 AST 是否包含 inline_script 引用（可提前退出，比 foldNode7 快得多）
+        // 性能优化：单趟扫描 AllArray，避免触发 _nodes 缓存数组分配与闭包/枚举器开销
         let rec containsInlineScriptRef (node: Node) =
-            // 检查节点自身的 key 是否是 inline_script
-            if node.KeyId.lower = keyIdLower then true
-            // 检查直接子元素中是否有 inline_script 引用（不递归）
-            elif node.AllArray |> Array.exists (function
-                | NodeC n -> n.KeyId.lower = keyIdLower
-                | LeafC l -> l.KeyId.lower = keyIdLower
-                | _ -> false)
-            then true
-            // 递归检查子节点
-            else node.Nodes |> Seq.exists containsInlineScriptRef
+            if node.KeyId.lower = keyIdLower then
+                true
+            else
+                let arr = node.AllArray
+                let mutable found = false
+                let mutable i = 0
+                while not found && i < arr.Length do
+                    match arr.[i] with
+                    | NodeC n ->
+                        if n.KeyId.lower = keyIdLower || containsInlineScriptRef n then
+                            found <- true
+                    | LeafC l ->
+                        if l.KeyId.lower = keyIdLower then
+                            found <- true
+                    | _ -> ()
+                    i <- i + 1
+                found
 
         let folder (node: Node) (acc: Child list) =
             if node.KeyId.lower = keyIdLower then
@@ -1286,30 +1269,39 @@ type ResourceManager<'T when 'T :> ComputedData>
             for s in leafScriptRefs do
                 leafRefSet.Add(struct(s.Position.StartLine, s.Position.StartColumn, s.Position.EndLine, s.Position.EndColumn, s.KeyId.lower, s.ValueId.lower)) |> ignore
 
+            let rec addDescendantLeafTrivia (sharedTrivia: Trivia option) (c: Child) =
+                match c with
+                | NodeC n ->
+                    let arr = n.AllArray
+                    for i = 0 to arr.Length - 1 do
+                        addDescendantLeafTrivia sharedTrivia arr.[i]
+                | ValueClauseC vc ->
+                    let arr = vc.AllArray
+                    for i = 0 to arr.Length - 1 do
+                        addDescendantLeafTrivia sharedTrivia arr.[i]
+                | LeafC l -> l.Trivia <- sharedTrivia
+                | LeafValueC lv -> lv.Trivia <- sharedTrivia
+                | CommentC _ -> ()
+
+            let addTrivia originalPosition (c: Child) =
+                let sharedTrivia = Some { originalSource = Some originalPosition }
+                match c with
+                | NodeC n ->
+                    n.Trivia <- sharedTrivia
+                    let arr = n.AllArray
+                    for i = 0 to arr.Length - 1 do
+                        addDescendantLeafTrivia sharedTrivia arr.[i]
+                | LeafC l -> l.Trivia <- sharedTrivia
+                | LeafValueC lv -> lv.Trivia <- sharedTrivia
+                | ValueClauseC vc ->
+                    vc.Trivia <- sharedTrivia
+                    let arr = vc.AllArray
+                    for i = 0 to arr.Length - 1 do
+                        addDescendantLeafTrivia sharedTrivia arr.[i]
+                | CommentC _ -> ()
+
             let rec replaceCataFun (node: Node) =
                 let childFun (child: Child) =
-                    let triviaFor originalPosition =
-                        Some { originalSource = Some originalPosition }
-
-                    let rec addDescendantLeafTrivia originalPosition =
-                        function
-                        | NodeC n -> n.AllArray |> Array.iter (addDescendantLeafTrivia originalPosition)
-                        | ValueClauseC vc -> vc.AllArray |> Array.iter (addDescendantLeafTrivia originalPosition)
-                        | LeafC l -> l.Trivia <- triviaFor originalPosition
-                        | LeafValueC lv -> lv.Trivia <- triviaFor originalPosition
-                        | CommentC _ -> ()
-
-                    let addTrivia originalPosition =
-                        function
-                        | NodeC n ->
-                            n.Trivia <- triviaFor originalPosition
-                            n.AllArray |> Array.iter (addDescendantLeafTrivia originalPosition)
-                        | LeafC l -> l.Trivia <- triviaFor originalPosition
-                        | LeafValueC lv -> lv.Trivia <- triviaFor originalPosition
-                        | ValueClauseC vc ->
-                            vc.Trivia <- triviaFor originalPosition
-                            vc.AllArray |> Array.iter (addDescendantLeafTrivia originalPosition)
-                        | CommentC _ -> ()
 
                     match child with
                     | NodeC n ->
@@ -1320,58 +1312,58 @@ type ResourceManager<'T when 'T :> ComputedData>
                             replaceInlineParametersWithoutDefaults isParams key
 
                         let rec foldOverNode stringReplacer inlineScriptPathReplacer (node: Node) =
-                            node.Key <- stringReplacer node.Key
+                            let oldNodeKey = node.Key
+                            let newNodeKey = stringReplacer oldNodeKey
+                            if not (obj.ReferenceEquals(newNodeKey, oldNodeKey)) && newNodeKey <> oldNodeKey then
+                                node.Key <- newNodeKey
 
-                            let stringTokenReplaceWith replacer (token: StringTokens) =
-                                let res = replacer (token.GetString())
-                                StringResource.stringManager.InternIdentifierToken res
-
-                            let replaceValueWith replacer (v: Value) =
+                            let inline replaceValueWith replacer (v: Value) =
                                 match v with
-                                | Value.String s -> String(stringTokenReplaceWith replacer s)
-                                | Value.QString s -> QString(stringTokenReplaceWith replacer s)
-                                | Value.Bool _ | Value.Int _ | Value.Float _ ->
-                                    // For non-string values, convert to string, attempt replacement,
-                                    // then re-parse if the replacement changed anything.
-                                    // This handles cases like script paths containing $PARAM$
-                                    // that were parsed as identifiers.
-                                    let raw = v.ToRawString()
-                                    let replaced = replacer raw
-                                    if raw <> replaced then
-                                        String(StringResource.stringManager.InternIdentifierToken replaced)
-                                    else
-                                        v
+                                | Value.String s ->
+                                    let orig = s.GetString()
+                                    let res = replacer orig
+                                    if obj.ReferenceEquals(res, orig) || res = orig then v
+                                    else String(StringResource.stringManager.InternIdentifierToken res)
+                                | Value.QString s ->
+                                    let orig = s.GetString()
+                                    let res = replacer orig
+                                    if obj.ReferenceEquals(res, orig) || res = orig then v
+                                    else QString(StringResource.stringManager.InternIdentifierToken res)
                                 | _ -> v
 
-                            let replaceValue = replaceValueWith stringReplacer
-
-                            node.Leaves
-                            |> Seq.iter (fun (l: Leaf) ->
-                                l.Key <- stringReplacer l.Key
-                                let valueReplacer =
-                                    if l.KeyId.lower = keyIdLower || (node.KeyId.lower = keyIdLower && l.KeyId.lower = scriptKeyIdLower) then
-                                        inlineScriptPathReplacer
-                                    else
-                                        stringReplacer
-                                l.Value <- replaceValueWith valueReplacer l.Value)
-
-                            // After replacing LeafValues, split any unquoted values that contain spaces
-                            // into multiple LeafValues. Avoid reallocating AllArray when no split occurs.
+                            // Single pass over AllArray to update Leaf keys/values and split unquoted LeafValues
+                            // containing spaces without forcing node.Leaves array allocation.
                             let currentAll = node.AllArray
                             let mutable splitBuffer: ResizeArray<Child> | null = null
 
                             for i = 0 to currentAll.Length - 1 do
                                 let child = currentAll.[i]
                                 match child with
+                                | LeafC l ->
+                                    let oldKey = l.Key
+                                    let newKey = stringReplacer oldKey
+                                    if not (obj.ReferenceEquals(newKey, oldKey)) && newKey <> oldKey then
+                                        l.Key <- newKey
+                                    let valueReplacer =
+                                        if l.KeyId.lower = keyIdLower || (node.KeyId.lower = keyIdLower && l.KeyId.lower = scriptKeyIdLower) then
+                                            inlineScriptPathReplacer
+                                        else
+                                            stringReplacer
+                                    let oldVal = l.Value
+                                    let newVal = replaceValueWith valueReplacer oldVal
+                                    if not (obj.ReferenceEquals(newVal, oldVal)) then
+                                        l.Value <- newVal
+                                    if not (isNull splitBuffer) then splitBuffer.Add(child)
                                 | LeafValueC lv ->
                                     let origValue = lv.Value
-                                    let newValue = replaceValue origValue
-                                    match origValue with
+                                    let newValue = replaceValueWith stringReplacer origValue
+                                    match newValue with
                                     | Value.QString _ ->
-                                        lv.Value <- newValue
+                                        if not (obj.ReferenceEquals(newValue, origValue)) then
+                                            lv.Value <- newValue
                                         if not (isNull splitBuffer) then splitBuffer.Add(child)
-                                    | _ ->
-                                        let text = newValue.ToRawString()
+                                    | Value.String s ->
+                                        let text = s.GetString()
                                         if text.IndexOf(' ') >= 0 then
                                             if isNull splitBuffer then
                                                 splitBuffer <- ResizeArray<Child>(currentAll.Length + 2)
@@ -1382,8 +1374,11 @@ type ResourceManager<'T when 'T :> ComputedData>
                                                 splitBuffer.Add(
                                                     LeafValueC(LeafValue(String(StringResource.stringManager.InternIdentifierToken(parts.[pIdx])), lv.Position)))
                                         else
-                                            lv.Value <- newValue
+                                            if not (obj.ReferenceEquals(newValue, origValue)) then
+                                                lv.Value <- newValue
                                             if not (isNull splitBuffer) then splitBuffer.Add(child)
+                                    | _ ->
+                                        if not (isNull splitBuffer) then splitBuffer.Add(child)
                                 | _ ->
                                     if not (isNull splitBuffer) then splitBuffer.Add(child)
 
@@ -1399,27 +1394,30 @@ type ResourceManager<'T when 'T :> ComputedData>
                             // Parameter substitution can turn a template entry into a comment,
                             // e.g. $NO_ELEC$electronics = ... with NO_ELEC = "#".
                             let startsWithCommentMarker (text: string) =
-                                text.AsSpan().TrimStart().StartsWith("#".AsSpan(), StringComparison.Ordinal)
+                                let mutable k = 0
+                                while k < text.Length && Char.IsWhiteSpace text.[k] do
+                                    k <- k + 1
+                                k < text.Length && text.[k] = '#'
+
+                            let isCommentChild =
+                                function
+                                | NodeC child -> startsWithCommentMarker child.Key
+                                | LeafC leaf -> startsWithCommentMarker leaf.Key
+                                | LeafValueC leafValue ->
+                                    match leafValue.Value with
+                                    | Value.String s
+                                    | Value.QString s -> startsWithCommentMarker (s.GetString())
+                                    | _ -> false
+                                | _ -> false
 
                             let mutable hasCommentChild = false
                             let mutable cIdx = 0
                             while not hasCommentChild && cIdx < afterSplit.Length do
-                                hasCommentChild <-
-                                    match afterSplit.[cIdx] with
-                                    | NodeC child -> startsWithCommentMarker child.Key
-                                    | LeafC leaf -> startsWithCommentMarker leaf.Key
-                                    | LeafValueC leafValue -> startsWithCommentMarker (leafValue.Value.ToRawString())
-                                    | _ -> false
+                                hasCommentChild <- isCommentChild afterSplit.[cIdx]
                                 cIdx <- cIdx + 1
 
                             if hasCommentChild then
-                                node.AllArray <-
-                                    afterSplit
-                                    |> Array.filter (function
-                                        | NodeC child -> not (startsWithCommentMarker child.Key)
-                                        | LeafC leaf -> not (startsWithCommentMarker leaf.Key)
-                                        | LeafValueC leafValue -> not (startsWithCommentMarker (leafValue.Value.ToRawString()))
-                                        | _ -> true)
+                                node.AllArray <- afterSplit |> Array.filter (isCommentChild >> not)
 
 
                         if

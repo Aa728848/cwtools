@@ -201,10 +201,17 @@ module Scopes =
     let private groupStartChars = System.Buffers.SearchValues.Create("([{")
 
     let private splitOnDotsOutsideGroups (key: string) =
-        if key.IndexOf('.') < 0 then
+        let firstDot = key.IndexOf('.')
+        if firstDot < 0 then
             [| key |]
+        elif key.AsSpan().IndexOfAny(groupStartChars) < 0 then
+            let secondDot = key.IndexOf('.', firstDot + 1)
+            if secondDot < 0 then
+                [| key.Substring(0, firstDot); key.Substring(firstDot + 1) |]
+            else
+                key.Split('.')
         else
-            let parts = ResizeArray<string>()
+            let parts = ResizeArray<string>(4)
             let mutable depth = 0
             let mutable start = 0
 
@@ -240,10 +247,16 @@ module Scopes =
                 parts.[last] <- parts.[last] + key.Substring(atIndex)
                 parts
 
-    let private splitScopePathWithLast key =
-        let keys = splitScopePath key
-        let keylength = keys.Length - 1
-        keys |> Array.mapi (fun i k -> k, i = keylength)
+    let private splitScopePathWithLast (key: string) =
+        if key.IndexOf('.') < 0 then
+            [| key, true |]
+        else
+            let keys = splitScopePath key
+            let keylength = keys.Length - 1
+            let res = Array.zeroCreate<string * bool> keys.Length
+            for i = 0 to keylength do
+                res.[i] <- keys.[i], i = keylength
+            res
 
     let createJominiChangeScope oneToOneScopes (varPrefixFun: varPrefixFunc) =
         ChangeScope

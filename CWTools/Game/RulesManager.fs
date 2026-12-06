@@ -508,13 +508,10 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
     let buildServices rulesWrapper (typeMapSource: Map<string, PrefixOptimisedStringSet>) loc files =
         buildServicesFor lookup tempEnumMap rulesWrapper typeMapSource loc files
 
-    let scriptedParameterPattern =
-        Regex(@"\$([^$|]+)(?:\|([^$]*))?\$", RegexOptions.Compiled)
-
     /// Resolve inline [[PARAM]content] conditional blocks within a string.
     /// Handles cases where [[PARAM]content] is embedded within a larger
     /// identifier token (e.g., "prefix[[PARAM]_suffix]").
-    let rec resolveInlineBracketConditionals (values: Map<string, string>) (text: string) =
+    let rec resolveInlineBracketConditionals (values: Dictionary<string, string>) (text: string) =
         if text.IndexOf("[[", StringComparison.Ordinal) < 0 then
             text
         else
@@ -568,8 +565,8 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         if depth = 0 then
                             let content = text.Substring(contentStart, k - contentStart)
                             let presentAndEnabled =
-                                match values |> Map.tryFind paramName with
-                                | Some v when not (String.Equals(v.Trim(), "no", StringComparison.OrdinalIgnoreCase)) -> true
+                                match values.TryGetValue paramName with
+                                | true, v when not (String.Equals(v.Trim(), "no", StringComparison.OrdinalIgnoreCase)) -> true
                                 | _ -> false
                             let includeContent = if negated then not presentAndEnabled else presentAndEnabled
                             if includeContent then
@@ -587,39 +584,37 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
             sb.ToString()
 
+    let emptyParamDict = Dictionary<string, string>(0, StringComparer.Ordinal)
+
     let createScriptedParameterReplacer (parameters: (string * string) seq) =
+        let isEmptyList =
+            match parameters with
+            | :? ((string * string) list) as l -> List.isEmpty l
+            | _ -> false
+
         let values =
-            parameters
-            |> Seq.choose (fun (key, value) ->
-                let name = normalizeParameterKey key
-                if String.IsNullOrWhiteSpace name then None else Some(name, value))
-            |> Map.ofSeq
+            if isEmptyList then
+                emptyParamDict
+            else
+                let d = Dictionary<string, string>(StringComparer.Ordinal)
+                for (key, value) in parameters do
+                    let name = normalizeParameterKey key
+                    if not (String.IsNullOrWhiteSpace name) then
+                        d.[name] <- value
+                if d.Count = 0 then emptyParamDict else d
 
         fun (text: string) ->
             if String.IsNullOrEmpty text then
                 text
             else
                 let hasBrackets = text.IndexOf("[[", StringComparison.Ordinal) >= 0
-                let hasDollar = text.IndexOf('$') >= 0
+                let afterBrackets =
+                    if hasBrackets then resolveInlineBracketConditionals values text else text
 
-                if not hasBrackets && not hasDollar then
-                    text
+                if values.Count = 0 && afterBrackets.IndexOf('|') < 0 then
+                    afterBrackets
                 else
-                    let afterBrackets =
-                        if hasBrackets then resolveInlineBracketConditionals values text else text
-
-                    if afterBrackets.IndexOf('$') < 0 then
-                        afterBrackets
-                    else
-                        scriptedParameterPattern.Replace(
-                            afterBrackets,
-                            MatchEvaluator(fun m ->
-                                let name = m.Groups.[1].Value
-                                match values |> Map.tryFind name with
-                                | Some value -> value
-                                | None when m.Groups.[2].Success -> m.Groups.[2].Value
-                                | None -> m.Value)
-                        )
+                    CWTools.Utilities.ParameterSubstitution.replace values true afterBrackets
 
     let replaceScriptedParameters (parameters: (string * string) seq) (text: string) =
         (createScriptedParameterReplacer parameters) text
@@ -973,7 +968,8 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         let subTimer = System.Diagnostics.Stopwatch.StartNew()
         let collectEntityFacts (entity: Entity) =
             try
-                let referencedTypes, definedVariables, _, _, savedEventTargets = tempInfoService.BatchFolds entity
+                let struct (referencedTypes, definedVariables, savedEventTargets) =
+                    tempInfoService.BatchRefreshFolds("scripted_effect", entity)
                 let scriptedEffectReferences =
                     match referencedTypes.TryGetValue "scripted_effect" with
                     | true, refs -> List.ofSeq refs
@@ -1148,7 +1144,15 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     hs
 
                 let extractCallParams (callNode: Node) =
-                    callNode.Values |> List.map (fun l -> "$" + l.Key + "$", l.ValueText)
+                    let leaves = callNode.Leaves
+                    if leaves.Length = 0 then
+                        []
+                    else
+                        let mutable acc = []
+                        for i = leaves.Length - 1 downto 0 do
+                            let l = leaves.[i]
+                            acc <- ("$" + l.Key + "$", l.ValueText) :: acc
+                        acc
 
                 let findCallParams (pos: range) =
                     findEntityNode pos |> Option.map (snd >> extractCallParams) |> Option.defaultValue []
@@ -1218,15 +1222,39 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
                 let targetSavingEffects = closeTargetSavingEffects 12 directTargetSavingEffects
 
-                let canonicalParams parameters =
+                let canonicalParams (parameters: (string * string) list) =
+                    // Length-prefixed encoding guarantees strict injectivity (INV-21b) even when values contain '=' or ';'.
+                    let inline appendPair (sb: System.Text.StringBuilder) (k: string) (v: string) =
+                        sb.Append(k.Length).Append(':').Append(k).Append(v.Length).Append(':').Append(v) |> ignore
                     match parameters with
                     | [] -> ""
-                    | [ (k, v) ] -> k + "=" + v
+                    | [ (k, v) ] ->
+                        let sb = System.Text.StringBuilder(k.Length + v.Length + 8)
+                        appendPair sb k v
+                        sb.ToString()
+                    | [ (k1, v1); (k2, v2) ] ->
+                        let sb = System.Text.StringBuilder(k1.Length + v1.Length + k2.Length + v2.Length + 16)
+                        if String.CompareOrdinal(k1, k2) <= 0 then
+                            appendPair sb k1 v1; appendPair sb k2 v2
+                        else
+                            appendPair sb k2 v2; appendPair sb k1 v1
+                        sb.ToString()
                     | _ ->
-                        parameters
-                        |> List.sortBy fst
-                        |> List.map (fun (k, v) -> k + "=" + v)
-                        |> String.concat ";"
+                        let arr = Array.ofList parameters
+                        // Stable insertion sort preserves List.sortBy fst semantics with zero extra clones.
+                        for i = 1 to arr.Length - 1 do
+                            let cur = arr.[i]
+                            let curKey = fst cur
+                            let mutable j = i - 1
+                            while j >= 0 && String.CompareOrdinal(fst arr.[j], curKey) > 0 do
+                                arr.[j + 1] <- arr.[j]
+                                j <- j - 1
+                            arr.[j + 1] <- cur
+                        let sb = System.Text.StringBuilder(arr.Length * 20)
+                        for i = 0 to arr.Length - 1 do
+                            let k, v = arr.[i]
+                            appendPair sb k v
+                        sb.ToString()
 
                 let onlyConcreteValues (definedVariables: Map<string, ResizeArray<string * range>>) =
                     definedVariables
@@ -1352,20 +1380,25 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     ConcurrentDictionary<
                         string,
                         Lazy<(Map<string, ResizeArray<string * range>> * (string * range * Scope) list) list>
-                     >()
+                     >(256, 1024, StringComparer.Ordinal)
 
                 let collectFromTopLevel name parameters callContext =
                     let key = lower name + "|" + canonicalParams parameters + "|" + contextKey callContext
 
-                    let cached =
-                        topLevelExpansions.GetOrAdd(
-                            key,
-                            fun _ ->
-                                lazy
-                                    (collectFromScriptedEffect 0 name parameters callContext Set.empty)
-                        )
+                    match topLevelExpansions.TryGetValue key with
+                    | true, cached -> cached.Value
+                    | false, _ ->
+                        let cached =
+                            topLevelExpansions.GetOrAdd(
+                                key,
+                                fun _ ->
+                                    System.Lazy<_>(
+                                        (fun () -> collectFromScriptedEffect 0 name parameters callContext Set.empty),
+                                        System.Threading.LazyThreadSafetyMode.ExecutionAndPublication
+                                    )
+                            )
 
-                    cached.Value
+                        cached.Value
 
                 let rawReferencedExpansions =
                     entityFacts

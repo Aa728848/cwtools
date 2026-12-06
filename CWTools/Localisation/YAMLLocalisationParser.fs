@@ -187,9 +187,24 @@ module YAMLLocalisationParser =
                                 col <- col + 1L
                             let ver =
                                 if i > vStart then
-                                    let v = text.Substring(vStart, i - vStart)
+                                    let opt =
+                                        if i - vStart = 1 then
+                                            match text.[vStart] with
+                                            | '0' -> Some "0"
+                                            | '1' -> Some "1"
+                                            | '2' -> Some "2"
+                                            | '3' -> Some "3"
+                                            | '4' -> Some "4"
+                                            | '5' -> Some "5"
+                                            | '6' -> Some "6"
+                                            | '7' -> Some "7"
+                                            | '8' -> Some "8"
+                                            | '9' -> Some "9"
+                                            | _ -> Some(text.Substring(vStart, 1))
+                                        else
+                                            Some(text.Substring(vStart, i - vStart))
                                     skipWs ()
-                                    Some v
+                                    opt
                                 else
                                     None
                             let dStart = i
@@ -262,9 +277,15 @@ module YAMLLocalisationParser =
             getRecordsByLanguage l |> Seq.map (fun r -> (r.key, r.desc)) |> dict
 
         let getDesc l x =
-            getRecordsByLanguage l
-            |> Seq.tryPick (fun r -> if r.key = x then Some r.desc else None)
-            |> Option.defaultValue x
+            // Scan in reverse so duplicate keys follow last-wins, matching `values` and `valueMap`.
+            let mutable idx = resizeArray.Count - 1
+            let mutable found: string | null = null
+            while isNull found && idx >= 0 do
+                let struct (r, rl) = resizeArray.[idx]
+                if rl = l && r.key = x then
+                    found <- r.desc
+                idx <- idx - 1
+            if isNull found then x else found
 
         let getEntries lang = getRecordsByLanguage lang
 

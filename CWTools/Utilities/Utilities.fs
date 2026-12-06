@@ -233,76 +233,174 @@ type StringMetadata =
 
 [<Sealed>]
 type StringResourceManager() =
-    // TODO: Replace with arrays?
-    let initConcurrency = max 8 (Environment.ProcessorCount * 2)
-    let strings = new ConcurrentDictionary<string, StringTokens>(initConcurrency, 16384)
-    let ints = new ConcurrentDictionary<StringToken, string>(initConcurrency, 32768)
-    let metadata = new ConcurrentDictionary<StringToken, StringMetadata>(initConcurrency, 32768)
+    static let chunkSize = 4096
+    static let chunkShift = 12
+    static let chunkMask = 4095
+    static let maxChunks = 1024
+
+    static let isAlreadyLowerUnquoted (s: string) =
+        let mutable ok = true
+        let mutable k = 0
+        while ok && k < s.Length do
+            let c = s.[k]
+            if c = '"' || (c >= 'A' && c <= 'Z') || c >= '\u0080' then
+                ok <- false
+            k <- k + 1
+        ok
+
+    let initConcurrency = max 256 (Environment.ProcessorCount * 16)
+    let strings = new ConcurrentDictionary<string, StringTokens>(initConcurrency, 131072, StringComparer.Ordinal)
+    let ints = new ConcurrentDictionary<StringToken, string>(initConcurrency, 131072)
+    let metadata = new ConcurrentDictionary<StringToken, StringMetadata>(initConcurrency, 131072)
     [<NonSerialized>]
-    let mutable internLocks = Array.init 256 (fun _ -> obj ())
+    let mutable internLocks = Array.init 1024 (fun _ -> obj ())
+    [<NonSerialized>]
+    let mutable chunkAllocLock = obj ()
+    [<NonSerialized>]
+    let mutable intChunks = Array.zeroCreate<string array> maxChunks
+    [<NonSerialized>]
+    let mutable metaChunks = Array.zeroCreate<StringMetadata array> maxChunks
+    [<NonSerialized>]
+    let mutable hasYesToken = false
+    [<NonSerialized>]
+    let mutable yesToken = Unchecked.defaultof<StringTokens>
+    [<NonSerialized>]
+    let mutable hasNoToken = false
+    [<NonSerialized>]
+    let mutable noToken = Unchecked.defaultof<StringTokens>
 
     let mutable i = 0
 
+    let setSlot (id: int) (str: string) (meta: StringMetadata) =
+        let ci = id >>> chunkShift
+        if uint32 ci < uint32 maxChunks then
+            let mutable sc = Volatile.Read(&intChunks.[ci])
+            if isNull sc then
+                lock chunkAllocLock (fun () ->
+                    sc <- intChunks.[ci]
+                    if isNull sc then
+                        let newSc = Array.zeroCreate<string> chunkSize
+                        let newMc = Array.zeroCreate<StringMetadata> chunkSize
+                        Volatile.Write(&metaChunks.[ci], newMc)
+                        Volatile.Write(&intChunks.[ci], newSc)
+                        sc <- newSc)
+            let mc = Volatile.Read(&metaChunks.[ci])
+            mc.[id &&& chunkMask] <- meta
+            Volatile.Write(&sc.[id &&& chunkMask], str)
+
+    let computeMetadata (ls: string) =
+        if ls.Length > 0 then
+            let startsWithAmp = ls[0] = '@'
+            let startsWithSquareBracket = ls[0] = '[' || ls[0] = ']'
+            let mutable containsQuestionMark = false
+            let mutable containsHat = false
+            let mutable containsPipe = false
+            let mutable dollarCount = 0
+            for k = 0 to ls.Length - 1 do
+                match ls.[k] with
+                | '?' -> containsQuestionMark <- true
+                | '^' -> containsHat <- true
+                | '|' -> containsPipe <- true
+                | '$' -> dollarCount <- dollarCount + 1
+                | _ -> ()
+
+            StringMetadata(
+                startsWithAmp,
+                dollarCount >= 2,
+                containsQuestionMark,
+                containsHat,
+                startsWithSquareBracket,
+                containsPipe
+            )
+        else
+            StringMetadata(false, false, false, false, false, false)
+
     let addData (key: string) (ls: string) =
-        let quoted = key.StartsWith '\"' && key.EndsWith '\"'
+        let quoted = key.Length >= 1 && key.[0] = '"' && key.[key.Length - 1] = '"'
 
         match strings.TryGetValue(ls) with
         | true, existingLower ->
             let stringID = Interlocked.Increment(&i) - 1
             let newToken = StringTokens(existingLower.lower, stringID, quoted)
+            let meta =
+                let ci = existingLower.lower >>> chunkShift
+                if uint32 ci < uint32 maxChunks then
+                    let sc = Volatile.Read(&intChunks.[ci])
+                    if not (isNull sc) && not (isNull (Volatile.Read(&sc.[existingLower.lower &&& chunkMask]))) then
+                        Volatile.Read(&metaChunks.[ci]).[existingLower.lower &&& chunkMask]
+                    else
+                        metadata[existingLower.lower]
+                else
+                    metadata[existingLower.lower]
             ints[stringID] <- key
-            metadata[stringID] <- metadata[existingLower.lower]
+            metadata[stringID] <- meta
+            setSlot stringID key meta
             newToken
         | false, _ ->
-            let stringID = Interlocked.Add(&i, 2) - 2
-            let lowID = stringID + 1
+            let tokenMetadata = computeMetadata ls
 
-            let tokenMetadata =
-                if ls.Length > 0 then
-                    let startsWithAmp = ls[0] = '@'
-                    let containsQuestionMark = ls.IndexOf('?') >= 0
-                    let containsHat = ls.IndexOf('^') >= 0
-                    let first = ls.IndexOf('$')
-                    let last = ls.LastIndexOf('$')
-                    let containsDoubleDollar = first >= 0 && first <> last
-                    let startsWithSquareBracket = ls[0] = '[' || ls[0] = ']'
-                    let containsPipe = ls.IndexOf('|') >= 0
+            if obj.ReferenceEquals(key, ls) then
+                let id = Interlocked.Increment(&i) - 1
+                let lowerToken = StringTokens(id, id, false)
+                ints[id] <- ls
+                metadata[id] <- tokenMetadata
+                setSlot id ls tokenMetadata
+                lowerToken
+            else
+                let stringID = Interlocked.Add(&i, 2) - 2
+                let lowID = stringID + 1
+                let normalToken = StringTokens(lowID, stringID, quoted)
+                let lowerToken = StringTokens(lowID, lowID, false)
 
-                    StringMetadata(
-                        startsWithAmp,
-                        containsDoubleDollar,
-                        containsQuestionMark,
-                        containsHat,
-                        startsWithSquareBracket,
-                        containsPipe
-                    )
-                else
-                    StringMetadata(false, false, false, false, false, false)
+                ints[lowID] <- ls
+                ints[stringID] <- key
+                metadata[lowID] <- tokenMetadata
+                metadata[stringID] <- tokenMetadata
+                setSlot lowID ls tokenMetadata
+                setSlot stringID key tokenMetadata
 
-            let normalToken = StringTokens(lowID, stringID, quoted)
-            let lowerToken = StringTokens(lowID, lowID, false)
+                strings.TryAdd(ls, lowerToken) |> ignore
 
-            ints[lowID] <- ls
-            ints[stringID] <- key
-            metadata[lowID] <- tokenMetadata
-            metadata[stringID] <- tokenMetadata
-
-            strings.TryAdd(ls, lowerToken) |> ignore
-
-            normalToken
+                normalToken
 
     [<OnDeserialized>]
     member _.OnDeserialized(_context: StreamingContext) =
-        internLocks <- Array.init 256 (fun _ -> obj ())
+        internLocks <- Array.init 1024 (fun _ -> obj ())
+        chunkAllocLock <- obj ()
+        intChunks <- Array.zeroCreate<string array> maxChunks
+        metaChunks <- Array.zeroCreate<StringMetadata array> maxChunks
+        hasYesToken <- false
+        hasNoToken <- false
+        for kv in ints do
+            match metadata.TryGetValue(kv.Key) with
+            | true, meta -> setSlot kv.Key kv.Value meta
+            | false, _ -> ()
+
+    member this.GetBoolToken(value: bool) : StringTokens =
+        if value then
+            if Volatile.Read(&hasYesToken) then
+                yesToken
+            else
+                let t = this.InternIdentifierToken("yes")
+                yesToken <- t
+                Volatile.Write(&hasYesToken, true)
+                t
+        else if Volatile.Read(&hasNoToken) then
+            noToken
+        else
+            let t = this.InternIdentifierToken("no")
+            noToken <- t
+            Volatile.Write(&hasNoToken, true)
+            t
 
     member _.InternIdentifierToken(s: string) : StringTokens =
         match strings.TryGetValue(s) with
         | true, token -> token
         | false, _ ->
-            let lower = s.ToLower().Trim('"')
+            let lower = if isAlreadyLowerUnquoted s then s else s.ToLower().Trim('"')
             let hash = StringComparer.Ordinal.GetHashCode(lower) &&& Int32.MaxValue
 
-            lock internLocks[hash % internLocks.Length] (fun () ->
+            lock internLocks[hash &&& 1023] (fun () ->
                 match strings.TryGetValue(s) with
                 | true, token -> token
                 | false, _ ->
@@ -313,10 +411,51 @@ type StringResourceManager() =
                     else
                         strings[s])
 
-    member x.GetStringForIDs(id: StringTokens) = ints[id.normal]
-    member x.GetLowerStringForIDs(id: StringTokens) = ints[id.lower]
-    member x.GetStringForID(id: StringToken) = ints[id]
-    member x.GetMetadataForID(id: StringToken) = metadata[id]
+    member this.InternIdentifierSpan(span: ReadOnlySpan<char>) : StringTokens =
+        let lookup = strings.GetAlternateLookup<ReadOnlySpan<char>>()
+        let mutable token = Unchecked.defaultof<StringTokens>
+        if lookup.TryGetValue(span, &token) then
+            token
+        else
+            this.InternIdentifierToken(span.ToString())
+
+    member this.InternAndGetString(span: ReadOnlySpan<char>) : string =
+        let lookup = strings.GetAlternateLookup<ReadOnlySpan<char>>()
+        let mutable token = Unchecked.defaultof<StringTokens>
+        if lookup.TryGetValue(span, &token) then
+            this.ReadString(token.normal)
+        else
+            let s = span.ToString()
+            let t = this.InternIdentifierToken(s)
+            this.ReadString(t.normal)
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member private _.ReadString(id: int) =
+        let ci = id >>> chunkShift
+        if uint32 ci < uint32 maxChunks then
+            let sc = intChunks.[ci]
+            if not (isNull sc) then
+                let s = sc.[id &&& chunkMask]
+                if not (isNull s) then s else ints[id]
+            else
+                ints[id]
+        else
+            ints[id]
+
+    member x.GetStringForIDs(id: StringTokens) = x.ReadString(id.normal)
+    member x.GetLowerStringForIDs(id: StringTokens) = x.ReadString(id.lower)
+    member x.GetStringForID(id: StringToken) = x.ReadString(id)
+
+    member _.GetMetadataForID(id: StringToken) =
+        let ci = id >>> chunkShift
+        if uint32 ci < uint32 maxChunks then
+            let sc = intChunks.[ci]
+            if not (isNull sc) && not (isNull sc.[id &&& chunkMask]) then
+                metaChunks.[ci].[id &&& chunkMask]
+            else
+                metadata[id]
+        else
+            metadata[id]
 
     /// Diagnostic: number of unique interned string forms (case-sensitive keys in `strings` dict)
     member _.StringCount = strings.Count
@@ -350,34 +489,101 @@ module Utils2 =
                 (Char.ToLowerInvariant c).GetHashCode()
 
     [<Sealed>]
+    type private InvariantLowerStringComparer() =
+        static let toLowerChar (c: char) =
+            if c >= 'A' && c <= 'Z' then char (int c + 32)
+            elif c < '\u0080' then c
+            else Char.ToLowerInvariant c
+
+        static let equalsSpan (x: ReadOnlySpan<char>) (y: ReadOnlySpan<char>) =
+            if x.Length <> y.Length then
+                false
+            else
+                let mutable eq = true
+                let mutable k = 0
+                while eq && k < x.Length do
+                    let cx = x.[k]
+                    let cy = y.[k]
+                    if cx <> cy && toLowerChar cx <> toLowerChar cy then
+                        eq <- false
+                    k <- k + 1
+                eq
+
+        static let hashSpan (s: ReadOnlySpan<char>) =
+            let mutable h = 2166136261u
+            for k = 0 to s.Length - 1 do
+                h <- (h ^^^ uint32 (toLowerChar s.[k])) * 16777619u
+            int h
+
+        static member Default = InvariantLowerStringComparer()
+
+        interface IEqualityComparer<string> with
+            member _.Equals(x, y) =
+                if obj.ReferenceEquals(x, y) then true
+                elif isNull x || isNull y then false
+                else equalsSpan (x.AsSpan()) (y.AsSpan())
+
+            member _.GetHashCode(s) =
+                if isNull s then 0 else hashSpan (s.AsSpan())
+
+        interface IAlternateEqualityComparer<ReadOnlySpan<char>, string> with
+            member _.Equals(alternate, other) =
+                if isNull other then false else equalsSpan alternate (other.AsSpan())
+
+            member _.GetHashCode(alternate) = hashSpan alternate
+            member _.Create(alternate) = alternate.ToString()
+
+    [<Sealed>]
     type LowerStringSparseTrie() =
-        let trie = Trie(CharacterComparer.Default)
+        let set = HashSet<string>(InvariantLowerStringComparer.Default)
+        let mutable trie: Trie | null = null
+        let trieGate = obj ()
 
         let idValueList = ResizeArray<StringTokens>()
         let macroTemplates = ResizeArray<string>()
         let mutable macroTemplateSet: HashSet<string> | null = null
 
+        let ensureTrie () =
+            let existing = Volatile.Read(&trie)
+            if not (isNull existing) then
+                existing
+            else
+                lock trieGate (fun () ->
+                    if not (isNull trie) then
+                        trie
+                    else
+                        let built = Trie(CharacterComparer.Default)
+                        for item in set do
+                            built.Add(item) |> ignore
+                        Volatile.Write(&trie, built)
+                        built)
+
         member this.Contains(key: string) =
-            if key <> "" then trie.Contains key else false
+            if key <> "" then set.Contains key else false
 
         member this.Contains(key: ReadOnlySpan<char>) =
-            if not key.IsEmpty then trie.Contains key else false
+            if not key.IsEmpty then
+                let lookup = set.GetAlternateLookup<ReadOnlySpan<char>>()
+                lookup.Contains key
+            else
+                false
 
         member this.LongestPrefixMatch(input: ReadOnlySpan<char>) : string | null =
             if not input.IsEmpty then
-                trie.LongestPrefixMatch input
+                (ensureTrie ()).LongestPrefixMatch input
             else
                 null
 
         member this.FindFirstByPrefix(input: ReadOnlySpan<char>) : string | null =
             if not input.IsEmpty then
-                (trie.EnumerateByPrefix input).FirstOrDefault()
+                ((ensureTrie ()).EnumerateByPrefix input).FirstOrDefault()
             else
                 null
 
         member this.AddWithIDs(value: string) =
             if value <> "" then
-                trie.Add(value) |> ignore
+                if set.Add(value) && not (isNull (Volatile.Read(&trie))) then
+                    Volatile.Write(&trie, null)
                 idValueList.Add(StringResource.stringManager.InternIdentifierToken value)
 
                 if value.IndexOf('$') >= 0 then
@@ -389,9 +595,10 @@ module Utils2 =
 
         member this.Add(value: string) =
             if value <> "" then
-                trie.Add(value) |> ignore
+                if set.Add(value) && not (isNull (Volatile.Read(&trie))) then
+                    Volatile.Write(&trie, null)
 
-        member this.Count = trie.Count
+        member this.Count = set.Count
         member _.IdValues = idValueList
 
         member _.StringValues =
@@ -420,6 +627,89 @@ module Utils2 =
         | _ -> items |> Seq.iter newSet.AddWithIDs
 
         newSet
+
+/// Zero-regex linear scanner equivalent to:
+/// - allowDefault = true : \$([^$|]+)(?:\|([^$]*))?\$
+/// - allowDefault = false: \$([^$|]+)\$
+module internal ParameterSubstitution =
+    let replace (values: Dictionary<string, string>) (allowDefault: bool) (text: string) : string =
+        if String.IsNullOrEmpty text then
+            text
+        else
+            let firstDollar = text.IndexOf('$')
+            if firstDollar < 0 then
+                text
+            else
+                let len = text.Length
+                let mutable sb: System.Text.StringBuilder | null = null
+                let mutable copiedUntil = 0
+                let mutable i = firstDollar
+                let lookup = values.GetAlternateLookup<ReadOnlySpan<char>>()
+
+                while i < len do
+                    if text.[i] = '$' then
+                        let nameStart = i + 1
+                        let mutable j = nameStart
+                        while j < len && text.[j] <> '$' && text.[j] <> '|' do
+                            j <- j + 1
+
+                        if j > nameStart && j < len then
+                            if text.[j] = '$' then
+                                let nameSpan = text.AsSpan(nameStart, j - nameStart)
+                                let mutable replacement = Unchecked.defaultof<string>
+                                if lookup.TryGetValue(nameSpan, &replacement) then
+                                    if isNull sb then
+                                        sb <- System.Text.StringBuilder(len)
+                                    if i > copiedUntil then
+                                        sb.Append(text, copiedUntil, i - copiedUntil) |> ignore
+                                    sb.Append(replacement) |> ignore
+                                    copiedUntil <- j + 1
+                                i <- j + 1
+                            elif allowDefault then
+                                // text.[j] = '|'
+                                let defStart = j + 1
+                                let mutable k = defStart
+                                while k < len && text.[k] <> '$' do
+                                    k <- k + 1
+                                if k < len then
+                                    let nameSpan = text.AsSpan(nameStart, j - nameStart)
+                                    let mutable replacement = Unchecked.defaultof<string>
+                                    let found = lookup.TryGetValue(nameSpan, &replacement)
+                                    if isNull sb then
+                                        sb <- System.Text.StringBuilder(len)
+                                    if i > copiedUntil then
+                                        sb.Append(text, copiedUntil, i - copiedUntil) |> ignore
+                                    if found then
+                                        sb.Append(replacement) |> ignore
+                                    else
+                                        sb.Append(text, defStart, k - defStart) |> ignore
+                                    copiedUntil <- k + 1
+                                    i <- k + 1
+                                else
+                                    i <- len
+                            else
+                                // allowDefault = false and hit '|': advance past '|' to next '$'
+                                let nextDollar = text.IndexOf('$', j + 1)
+                                i <- if nextDollar < 0 then len else nextDollar
+                        elif j = nameStart && j < len && text.[j] = '$' then
+                            // "$$..." -> keep first '$', retry starting at second '$'
+                            i <- j
+                        elif j < len then
+                            // "$|..." -> advance to next '$'
+                            let nextDollar = text.IndexOf('$', j + 1)
+                            i <- if nextDollar < 0 then len else nextDollar
+                        else
+                            i <- len
+                    else
+                        let nextDollar = text.IndexOf('$', i)
+                        i <- if nextDollar < 0 then len else nextDollar
+
+                if isNull sb then
+                    text
+                else
+                    if copiedUntil < len then
+                        sb.Append(text, copiedUntil, len - copiedUntil) |> ignore
+                    sb.ToString()
 
 /// Bounded nearest-name lookup used to append "did you mean X?" suggestions to
 /// validation error messages. Kept deliberately cheap: it only runs on error

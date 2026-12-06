@@ -252,136 +252,42 @@ module HOI4GameFunctions =
 
     let initGame (setupSettings: HOI4Settings) =
         let embeddedSettings =
-            match setupSettings.embedded with
-            | FromConfig(ef, crd) ->
-                createEmbeddedSettings
-                    ef
-                    crd
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    None
-            | Metadata cmd ->
-                createEmbeddedSettings
-                    []
-                    []
-                    (setupSettings.rules
-                     |> Option.map (fun r -> r.ruleFiles)
-                     |> Option.defaultValue [])
-                    (Some cmd)
-            | ManualSettings e -> e
-
+            StandardGameInit.resolveEmbedded setupSettings createEmbeddedSettings
+            |> StandardGameInit.normalizeLegacyEmbedded
         let validationSettings =
-            { validators =
-                CWTools.Validation.ValidationCore.toLocalStructureValidators
-                    [ validateIfWithNoEffect, "ifnoeffect"
-                      validateRedundantANDWithNOT, "AND"
-                      validateOptimisations embeddedSettings.featureSettings.ListMergeOptimisations, "opt" ]
-              globalValidators = []
-              dynamicValidators = []
-              experimentalValidators = []
-              heavyExperimentalValidators = []
-              experimental = setupSettings.validation.experimental
-              fileValidators = []
-              globalFileValidators = []
-              lookupValidators = []
-              globalLookupValidators = commonValidationRules
-              lookupFileValidators = []
-              scriptedParamsValidators = []
-              useRules = true
-              debugRulesOnly = false
-              localisationValidators = [] }
+            StandardGameInit.mkValidationSettings
+                [ validateIfWithNoEffect, "ifnoeffect"
+                  validateRedundantANDWithNOT, "AND"
+                  validateOptimisations embeddedSettings.featureSettings.ListMergeOptimisations, "opt" ]
+                commonValidationRules
+                []
+                setupSettings.validation.experimental
+        let locDataTypes = StandardGameInit.legacyLocDataTypes embeddedSettings
 
-        let settings =
-            { rootDirectories = setupSettings.rootDirectories
-              excludeGlobPatterns = setupSettings.excludeGlobPatterns
-              embedded = embeddedSettings
-              GameSettings.rules = setupSettings.rules
-              validation = setupSettings.validation
-              scriptFolders = setupSettings.scriptFolders
-              modFilter = setupSettings.modFilter
-              initialLookup = HOI4Lookup()
-              maxFileSize = setupSettings.maxFileSize
-              enableInlineScripts = false }
-
-        if scopeManager.Initialized |> not then
-            eprintfn "%A has no scopes" (settings.rootDirectories |> Array.head)
-        else
-            ()
-
-        let locSettings =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(l, v, links) ->
-                    (if l.Length = 0 then
-                         Legacy([], [], [])
-                     else
-                         Legacy(l, v, links))
-                | _ -> Legacy([], [], [])
-
-        let settings =
-            { settings with
-                embedded =
-                    { settings.embedded with
-                        localisationCommands = locSettings }
-                initialLookup = HOI4Lookup() }
-
-
-        let legacyLocDataTypes =
-            settings.embedded.localisationCommands
-            |> function
-                | Legacy(c, v, links) -> (c, v, links)
-                | _ -> ([], [], [])
-
-        let processLocalisationFunction lookup =
-            (createLocalisationFunctions HOI4.locStaticSettings createLocDynamicSettings legacyLocDataTypes lookup)
-
-        let rulesManagerSettings =
-            { rulesSettings = settings.rules
-              useFormulas = false
-              stellarisScopeTriggers = false
-              parseScope = scopeManager.ParseScope()
-              allScopes = scopeManager.AllScopes
-              anyScope = scopeManager.AnyScope
-              scopeGroups = scopeManager.ScopeGroups
-              changeScope = changeScope
-              scopeContextOverride = fun _ _ -> None
-              defaultContext = defaultContext
-              defaultLang = HOI4 HOI4Lang.Default
-              oneToOneScopesNames = oneToOneScopesNames
-              loadConfigRulesHook = loadConfigRulesHook
-              refreshConfigBeforeFirstTypesHook = refreshConfigBeforeFirstTypesHook
-              refreshConfigAfterFirstTypesHook = refreshConfigAfterFirstTypesHook
-              refreshConfigAfterVarDefHook = refreshConfigAfterVarDefHook
-              locFunctions = processLocalisationFunction }
-
-        let game =
-            GameObject.CreateGame
-                (settings,
-                 "hearts of iron iv",
-                 scriptFolders,
-                 Compute.computeHOI4Data,
-                 Compute.computeHOI4DataUpdate,
-                 (HOI4LocalisationService >> (fun f -> f :> ILocalisationAPICreator)),
-                 processLocalisationFunction,
-                 defaultContext,
-                 noneContext,
-                 Encoding.UTF8,
-                 Encoding.GetEncoding(1252),
-                 validationSettings,
-                 Hooks.globalLocalisation,
-                 (fun _ _ -> ()),
-                 ".yml",
-                 rulesManagerSettings,
-                 setupSettings.debugSettings)
-                afterInit
-
-        let defaultLang =
-            settings.validation.langs
-            |> Array.tryHead
-            |> Option.defaultValue (HOI4 HOI4Lang.Default)
-
-        (game, defaultLang)
+        StandardGameInit.createGameAndLang
+            setupSettings
+            embeddedSettings
+            validationSettings
+            HOI4Lookup
+            "hearts of iron iv"
+            scriptFolders
+            Compute.computeHOI4Data
+            Compute.computeHOI4DataUpdate
+            (HOI4LocalisationService >> (fun f -> f :> ILocalisationAPICreator))
+            (createLocalisationFunctions HOI4.locStaticSettings createLocDynamicSettings locDataTypes)
+            false
+            changeScope
+            defaultContext
+            noneContext
+            (HOI4 HOI4Lang.Default)
+            (HOI4 HOI4Lang.Default)
+            oneToOneScopesNames
+            loadConfigRulesHook
+            refreshConfigBeforeFirstTypesHook
+            refreshConfigAfterFirstTypesHook
+            refreshConfigAfterVarDefHook
+            ".yml"
+            afterInit
 
 open HOI4GameFunctions
 
