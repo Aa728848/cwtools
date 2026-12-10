@@ -34,6 +34,31 @@ let decompressData (compression: Compression) (data: byte[]) : byte[] =
         BZip2.Decompress(input, output, false)
         output.ToArray()
 
+/// Write a complete byte array to a file with a same-directory rename. A reader
+/// can observe the old complete file or the new complete file, never a partial
+/// write, which matters when two language-server instances share a cache path.
+let writeAllBytesAtomically (path: string) (data: byte[]) : unit =
+    let fullPath = Path.GetFullPath path
+    let directory =
+        match Path.GetDirectoryName fullPath with
+        | null -> "."
+        | value -> value
+    let fileName = Path.GetFileName fullPath
+    let tempPath = Path.Combine(directory, $".{fileName}.{System.Guid.NewGuid():N}.tmp")
+    try
+        do
+            use stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+            if data.Length > 0 then
+                stream.Write(data, 0, data.Length)
+            stream.Flush(true)
+        File.Move(tempPath, fullPath, true)
+    with _ ->
+        try
+            File.Delete tempPath
+        with _ ->
+            ()
+        reraise ()
+
 /// Write compressed data to file
 let compressAndWriteToFile (compression: Compression) (data: byte[]) (filename: string) : unit =
     let compressedData = compressData compression data
@@ -43,7 +68,7 @@ let compressAndWriteToFile (compression: Compression) (data: byte[]) (filename: 
         | NoCompression -> filename
         | Bz2 -> filename + getExtension compression
 
-    File.WriteAllBytes(fullFilename, compressedData)
+    writeAllBytesAtomically fullFilename compressedData
 
 /// Read and decompress data from file
 let readAndDecompressFromFile (filename: string) : byte[] =

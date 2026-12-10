@@ -1300,4 +1300,29 @@ let bugDerivedPropertyTests =
             wrongMagic.[2] <- 0x56uy // "CWV\0" fed to .cwb reader
             Expect.throwsT<System.IO.InvalidDataException> (fun () -> CWTools.Serializer.deserializeCachedResourceData "cwv_as_cwb.cwb" wrongMagic |> ignore) "CWV magic rejected by .cwb reader"
         }
+
+        test "[CACHE-ATOMIC] cache writes replace the whole destination and leave no temporary residue" {
+            let directory =
+                System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(),
+                    "cwtools-cache-atomic-" + Guid.NewGuid().ToString("N")
+                )
+            System.IO.Directory.CreateDirectory directory |> ignore
+            try
+                let target = System.IO.Path.Combine(directory, "stl.cwb")
+                System.IO.File.WriteAllBytes(target, [| 0x41uy |])
+                CWTools.CompressionOptions.writeAllBytesAtomically target [| 0x42uy; 0x43uy |]
+                Expect.equal
+                    (System.IO.File.ReadAllBytes target)
+                    [| 0x42uy; 0x43uy |]
+                    "atomic write must publish the complete replacement"
+                Expect.equal
+                    (System.IO.Directory.GetFiles(directory, "*.tmp").Length)
+                    0
+                    "atomic write must not leave temporary files behind"
+            finally
+                for file in System.IO.Directory.GetFiles directory do
+                    System.IO.File.Delete file
+                System.IO.Directory.Delete directory
+        }
     ]
