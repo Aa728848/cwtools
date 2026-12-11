@@ -775,6 +775,62 @@ type RuleValidationService
                     innerErrors
                     true)
 
+        let countUnmatchedTypeFieldCandidates childKind =
+            let mutable count = 0
+
+            for i = 0 to childCount - 1 do
+                let mutable keyIds = Unchecked.defaultof<StringTokens>
+                let mutable matchesKind = false
+
+                match childKind, allChildren.[i] with
+                | 0, NodeC child ->
+                    keyIds <- child.KeyId
+                    matchesKind <- true
+                | 1, LeafC leaf ->
+                    keyIds <- leaf.KeyId
+                    matchesKind <- true
+                | 2, LeafValueC leafValue ->
+                    keyIds <- leafValue.ValueId
+                    matchesKind <- true
+                | _ -> ()
+
+                if matchesKind then
+                    let mutable matchedAnyRule = false
+                    let mutable ruleIndex = 0
+
+                    while not matchedAnyRule && ruleIndex < rules.Length do
+                        match childKind, rules.[ruleIndex] with
+                        | 0, (NodeRule(l, _), _)
+                        | 1, (LeafRule(l, _), _)
+                        | 2, (LeafValueRule(l), _) ->
+                            matchedAnyRule <- FieldValidators.checkLeftField p Severity.Error ctx l keyIds
+                        | _ -> ()
+
+                        ruleIndex <- ruleIndex + 1
+
+                    if not matchedAnyRule then
+                        count <- count + 1
+
+            count
+
+        let shouldReportMissing field total minimum childKind =
+            match field with
+            | TypeField typeType ->
+                let hasDifferentTypeField =
+                    rules
+                    |> Array.exists (fun rule ->
+                        match rule with
+                        | NodeRule(TypeField other, _), _
+                        | LeafRule(TypeField other, _), _
+                        | LeafValueRule(TypeField other), _ -> other <> typeType
+                        | _ -> false)
+
+                // Only variants of one TypeField share unmatched candidates; different required types still report missing.
+                // The unmatched key retains its own diagnostic instead of also reporting that TypeField as absent.
+                hasDifferentTypeField
+                || minimum > total + countUnmatchedTypeFieldCandidates childKind
+            | _ -> true
+
         let inline checkCardinality (clause: IClause) innerErrors (rule: NewRule) =
             let _, ruleOpts = rule
             if ruleOpts.min <= 0 && ruleOpts.max >= childCount then
@@ -826,7 +882,7 @@ type RuleValidationService
                         else
                             0)
 
-                if opts.min > total && not hasMacro then
+                if opts.min > total && not hasMacro && shouldReportMissing l total opts.min 0 then
                     let minSeverity =
                         if opts.strictMin then
                             (opts.severity |> Option.defaultValue severity)
@@ -855,7 +911,7 @@ type RuleValidationService
                         else
                             0)
 
-                if opts.min > total && not hasMacro then
+                if opts.min > total && not hasMacro && shouldReportMissing l total opts.min 1 then
                     let minSeverity =
                         if opts.strictMin then
                             (opts.severity |> Option.defaultValue severity)
@@ -884,7 +940,7 @@ type RuleValidationService
                         else
                             0)
 
-                if opts.min > total && not hasMacro then
+                if opts.min > total && not hasMacro && shouldReportMissing l total opts.min 2 then
                     let minSeverity =
                         if opts.strictMin then
                             (opts.severity |> Option.defaultValue severity)

@@ -572,6 +572,113 @@ let testsv =
               with
               | OK -> failtest "desert should not match desert_planet_01_entity by prefix only"
               | Invalid _ -> ()
+          testWithCapturedLogs "unknown resource does not cascade into missing resource"
+          <| fun () ->
+              let config =
+                  "add_resource = {\n\
+                          ## cardinality = 1..inf\n\
+                          <resource> = float\n\
+                          ## cardinality = 1..inf\n\
+                          <resource> = value_field\n\
+                          ## cardinality = 0..inf\n\
+                          mult = value_field\n\
+                          }"
+
+              let createValidator config typeValues =
+                  let rules, _, _, _, _ =
+                      parseConfig
+                          (scopeManager.ParseScope())
+                          scopeManager.AllScopes
+                          (scopeManager.ParseScope () "Any")
+                          scopeManager.ScopeGroups
+                          ""
+                          config
+
+                  let typeRules =
+                      rules
+                      |> List.choose (function
+                          | TypeRule(_, rs) -> Some rs
+                          | _ -> None)
+                      |> Array.ofList
+
+                  let typesMap = typeValues |> Map.ofList |> fun m -> m.ToFrozenDictionary()
+
+                  let apply =
+                      RuleValidationService(
+                          RulesWrapper(rules |> List.toArray),
+                          [],
+                          typesMap,
+                          FrozenDictionary.Empty,
+                          FrozenDictionary.Empty,
+                          [||],
+                          FrozenSet.Empty,
+                          effectMap,
+                          effectMap,
+                          (scopeManager.ParseScope () "Any"),
+                          changeScope,
+                          defaultContext,
+                          STL STLLang.Default,
+                          processLocalisationLazy.Value,
+                          validateLocalisationLazy.Value
+                      )
+
+                  fun input ->
+                      match CKParser.parseString input "test" with
+                      | Success(r, _, _) ->
+                          let node = STLProcess.shipProcess.ProcessNode () "root" range.Zero r
+                          apply.ApplyNodeRule(typeRules, node)
+                      | Failure(e, _, _) -> failtest e
+
+              let validate =
+                  createValidator config [ "resource", createStringSet [ "energy" ] ]
+
+              let errorCodes result =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es |> List.map (fun e -> e.code)
+
+              let unknownResource =
+                  validate "add_resource = { sr_lingli = 1 mult = $ag_value$ }"
+
+              match unknownResource with
+              | OK -> failtest "an undefined resource should retain its own diagnostic"
+              | Invalid _ -> ()
+
+              Expect.equal
+                  (errorCodes unknownResource)
+                  [ "CW262" ]
+                  $"only the original unexpected-key diagnostic should remain: %A{unknownResource}"
+
+              Expect.equal (validate "add_resource = { energy = 1 }") OK "known resources remain valid"
+
+              Expect.contains
+                  (errorCodes (validate "add_resource = { }"))
+                  "CW242"
+                  "an empty block is still missing a resource"
+
+              Expect.contains
+                  (errorCodes (validate "add_resource = { mult = $ag_value$ }"))
+                  "CW242"
+                  "mult must not satisfy the required resource field"
+
+              let validateMultipleTypes =
+                  createValidator
+                      "multiple_types = {\n\
+                              ## cardinality = 1..inf\n\
+                              <resource> = float\n\
+                              ## cardinality = 1..inf\n\
+                              <technology> = float\n\
+                              }"
+                      [ "resource", createStringSet [ "energy" ]
+                        "technology", createStringSet [ "tech_one" ] ]
+
+              let multipleTypeCodes =
+                  validateMultipleTypes "multiple_types = { sr_lingli = 1 }" |> errorCodes
+
+              Expect.equal
+                  (multipleTypeCodes |> List.filter ((=) "CW242") |> List.length)
+                  2
+                  $"one unknown key must not satisfy two different TypeFields: %A{multipleTypeCodes}"
           testWithCapturedLogs "type prefix from dynamic scope values"
           <| fun () ->
               let config =
@@ -1755,4 +1862,3 @@ let dynamicParameterScanTests =
                   let ps = Compute.EU4.getScriptedEffectParams node
                   Expect.contains ps "no_effect" $"should extract no_effect from [[!no_effect], got %A{ps}"
               | Failure(e, _, _) -> Expect.isTrue false e ]
-
