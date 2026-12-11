@@ -19,6 +19,14 @@ type SymbolInformation =
       /// Confirmation citation declared via `## engine_evidence = ...`.
       engineEvidence: string option }
 
+module TypeDefinitionSource =
+    /// range.Zero is the source-less sentinel for embedded/generated definitions.
+    /// Its FileName decodes through FileIndex 0, so it must never claim ownership by
+    /// whichever real source file happened to receive that index.
+    let isInFiles (normalisePath: string -> string) (files: Set<string>) (definition: TypeDefInfo) =
+        definition.range <> range.Zero
+        && files.Contains(normalisePath definition.range.FileName)
+
 type GraphDataItem =
     {
         id: string

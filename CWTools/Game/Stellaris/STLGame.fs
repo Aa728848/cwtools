@@ -259,7 +259,7 @@ module STLGameFunctions =
             game.Lookup.typeDefInfo
             |> Map.toSeq
             |> Seq.choose (fun (typeKey, infos) ->
-                if infos |> Array.exists (fun info -> fileSet.Contains(normaliseRefreshPath info.range.FileName)) then
+                if infos |> Array.exists (TypeDefinitionSource.isInFiles normaliseRefreshPath fileSet) then
                     Some typeKey
                 else
                     None)

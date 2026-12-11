@@ -1635,7 +1635,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         typeDefInfo
                         |> Map.tryFind typeKey
                         |> Option.defaultValue [||]
-                        |> Array.filter (fun tdi -> not (fileSet.Contains(normaliseFilePath tdi.range.FileName)))
+                        |> Array.filter (TypeDefinitionSource.isInFiles normaliseFilePath fileSet >> not)
 
                     let updated =
                         changedTypeDefInfo
@@ -1746,7 +1746,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         typeDefInfo
                         |> Map.tryFind typeKey
                         |> Option.defaultValue [||]
-                        |> Array.filter (fun tdi -> not (fileSet.Contains(normaliseFilePath tdi.range.FileName)))
+                        |> Array.filter (TypeDefinitionSource.isInFiles normaliseFilePath fileSet >> not)
 
                     let updated =
                         changedTypeDefInfo

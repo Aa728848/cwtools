@@ -1429,6 +1429,70 @@ country_event = {
                   if Directory.Exists folder then
                       Directory.Delete(folder, true)
 
+          testWithCapturedLogs "scripted effect save preserves caller validation and navigation" <| fun () ->
+              let folder = "./testfiles/configtests/ruleswithglobaltests/STL/scripted"
+              let effectsFilename = Path.GetFullPath(Path.Combine(folder, "common", "scripted_effects", "test.txt"))
+              let eventsFilename = Path.GetFullPath(Path.Combine(folder, "events", "test.txt"))
+              let originalEffects = File.ReadAllText effectsFilename
+              let callerText, callerPos =
+                  File.ReadAllText(eventsFilename).Replace(
+                      "test_scripted_effect_none = yes",
+                      "test_scripted_effect_~none = yes"
+                  )
+                  |> cursorAtTildeMarker
+
+              let settings =
+                  { emptyStellarisSettings folder with
+                      rules =
+                          Some
+                              { ruleFiles = configFilesFromDir folder
+                                validateRules = true
+                                debugRulesOnly = false
+                                debugMode = false } }
+
+              let stl = STLGame(settings) :> IGame<STLComputedData>
+
+              let assertCallerResolves stage =
+                  let definitions =
+                      stl.Types()
+                      |> Map.tryFind "scripted_effect"
+                      |> Option.defaultValue [||]
+                      |> Array.map _.id
+
+                  Expect.contains definitions "test_scripted_effect_none" ($"{stage}: definition index lost the saved scripted effect")
+
+                  let target = stl.GoToType callerPos eventsFilename callerText
+                  Expect.isSome target ($"{stage}: scripted effect call should retain go to definition")
+                  Expect.equal
+                      (Path.GetFullPath target.Value.FileName)
+                      (Path.GetFullPath effectsFilename)
+                      ($"{stage}: go to definition should target the scripted effect file")
+
+                  let callerErrors =
+                      stl.ValidateFile false eventsFilename
+                      |> List.filter (fun error ->
+                          error.code = "CW263"
+                          && error.message.Contains("test_scripted_effect_none", StringComparison.Ordinal))
+
+                  Expect.isEmpty callerErrors ($"{stage}: a saved scripted effect must remain valid at its call site")
+
+              assertCallerResolves "initial load"
+
+              let updatedEffects =
+                  originalEffects.Replace(
+                      "test_scripted_effect_none = {",
+                      "test_scripted_effect_none = {\n    set_country_flag = yes"
+                  )
+              let stagedUpdate = stl.PrepareUpdateFileInteractive effectsFilename (Some updatedEffects)
+              Expect.isTrue (stl.CommitUpdateFileInteractive stagedUpdate) "editor save should commit the prepared resource"
+
+              match stl.PrepareScriptedTypes([ effectsFilename ], true) with
+              | Some stagedTypes ->
+                  Expect.isTrue (stl.CommitScriptedTypes stagedTypes) "scripted service refresh should commit"
+              | None -> Expect.isTrue false "scripted effect save should produce a scripted service refresh"
+
+              assertCallerResolves "incremental save"
+
           testWithCapturedLogs "right-hand scripted variable does not resolve as the left-hand typed key" <| fun () ->
               let folder =
                   Path.Combine(Path.GetTempPath(), "cwtools-scripted-variable-goto-" + Guid.NewGuid().ToString("N"))

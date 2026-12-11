@@ -248,8 +248,7 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             |> Seq.choose (fun (typeKey, infos) ->
                 if
                     infos
-                    |> Array.exists (fun info ->
-                        fileSet.Contains(normaliseIncrementalPath info.range.FileName))
+                    |> Array.exists (TypeDefinitionSource.isInFiles normaliseIncrementalPath fileSet)
                 then
                     Some typeKey
                 else

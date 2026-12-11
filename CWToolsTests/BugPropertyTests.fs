@@ -1241,6 +1241,29 @@ let bugDerivedPropertyTests =
                     Expect.isFalse (m.Equals baseR) $"trial {trial}: symmetry"
         }
 
+        test "[INV-30] source-less zero ranges never belong to file index zero" {
+            fileIndexOfFile "events/ensure-file-zero.txt" |> ignore
+            let zeroFile = fileOfFileIndex 0
+            let files = Set.ofList [ zeroFile ]
+            let atZeroFile = mkRange zeroFile (mkPos 1 0) (mkPos 1 1)
+            let definitionAt sourceRange =
+                { TypeDefInfo.id = "definition"
+                  validate = true
+                  range = sourceRange
+                  explicitLocalisation = []
+                  subtypes = [] }
+
+            Expect.isFalse
+                (TypeDefinitionSource.isInFiles id files (definitionAt range.Zero))
+                "The source-less sentinel must not claim the real file assigned FileIndex 0"
+            Expect.isTrue
+                (TypeDefinitionSource.isInFiles id files (definitionAt atZeroFile))
+                "A real source range in that file must still be indexed"
+            Expect.isFalse
+                (TypeDefinitionSource.isInFiles id files (definitionAt (mkRange "events/other.txt" (mkPos 1 0) (mkPos 1 1))))
+                "Other real files remain excluded"
+        }
+
         test "[INV-18/CWB-v3] Serializer v3 envelope round-trips 128-bit range & StringResourceManager and rejects legacy caches" {
             let fiTable = FileIndexTable()
             let idx0 = fiTable.FileToIndex("events/a.txt")
