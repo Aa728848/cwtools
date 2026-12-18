@@ -1356,7 +1356,58 @@ country_event = {
               Expect.contains
                   labels
                   "test_scripted_trigger_value"
-                  "Scripted triggers wrapping count_* without count should complete as trigger conditions" ]
+                  "Scripted triggers wrapping count_* without count should complete as trigger conditions"
+
+          testWithCapturedLogs "unresolved placeholder in script value parameter-name slot is not reported as unknown" <| fun () ->
+              let folder = "./testfiles/scriptValuePlaceholder"
+              let configtext = configFilesFromDir "./testfiles/configtests/ruleswithglobaltests/STL/scripted"
+
+              let settings =
+                  { emptyStellarisSettings folder with
+                      rules =
+                          Some
+                              { ruleFiles = configtext
+                                validateRules = true
+                                debugRulesOnly = false
+                                debugMode = false } }
+
+              let stl = STLGame(settings) :> IGame<STLComputedData>
+              let diagnostics = stl.ValidationErrors()
+
+              let unknownErrors =
+                  diagnostics
+                  |> List.filter (fun error -> error.message.Contains("Unknown parameter", StringComparison.Ordinal))
+
+              let hasUnknown name scriptValue =
+                  unknownErrors
+                  |> List.exists (fun error ->
+                      error.message.Contains($"Unknown parameter {name} for scripted value {scriptValue}", StringComparison.Ordinal))
+
+              Expect.isFalse
+                  (hasUnknown "percent_type" "dynamic_parameter")
+                  $"An outer parameter placeholder is not a literal script value parameter name, got %A{unknownErrors |> List.map _.message}"
+
+              Expect.isFalse
+                  (hasUnknown "hull" "dynamic_parameter")
+                  "The expanded hull parameter is accepted by the script value"
+
+              Expect.isTrue
+                  (hasUnknown "UNKNOWN" "scripted_param")
+                  "Existing literal unknown parameter diagnostics must remain enabled"
+
+              Expect.isTrue
+                  (hasUnknown "wrong_type" "dynamic_parameter")
+                  $"A literal unknown parameter name must still produce CW999, including when its value contains a placeholder; got %A{unknownErrors |> List.map (fun error -> error.code, error.message)}"
+
+              Expect.isTrue
+                  (hasUnknown "broken_type" "dynamic_parameter")
+                  "A malformed placeholder key must not be treated as a dynamic name"
+
+              Expect.isTrue
+                  (diagnostics
+                   |> List.exists (fun error ->
+                       error.message.Contains("Script value parameter PARAM is missing a value", StringComparison.Ordinal)))
+                  "Structural errors for a missing parameter value must remain unchanged" ]
 
 [<Tests>]
 let goToDefinitionRegressionTests =

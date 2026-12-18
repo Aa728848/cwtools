@@ -1,0 +1,14 @@
+simple = {
+    abs = yes
+}
+
+scripted_param = {
+    $PARAM$ = yes
+}
+
+dynamic_parameter = {
+    base = 0
+    [[hull] add = 1 ]
+    [[armor] add = 2 ]
+    mult = $percent$
+}

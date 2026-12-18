@@ -478,6 +478,11 @@ module CommonValidation =
             (referenceDetails.originalValue.GetString())
             None
 
+    let private isUnresolvedScriptParameter (key: string) =
+        let trimmed = key.Trim()
+        let matched = scriptedParameterPattern.Match(trimmed)
+        matched.Success && matched.Index = 0 && matched.Length = trimmed.Length
+
     let private parseScriptValueCallParams (referenceDetails: ReferenceDetails) =
         let splitStringList =
             referenceDetails.originalValue.GetString()
@@ -497,6 +502,7 @@ module CommonValidation =
             match parts with
             | key :: value :: rest ->
                 let paramName = normalizeParameterKey key
+                let isUnresolvedParameter = isUnresolvedScriptParameter key
 
                 let replacementParams =
                     if String.IsNullOrWhiteSpace paramName then
@@ -505,7 +511,10 @@ module CommonValidation =
                         ($"${paramName}$", value) :: replacementParams
 
                 let parameterNames =
-                    if String.IsNullOrWhiteSpace paramName then
+                    // A scripted effect/trigger can forward an outer parameter into
+                    // a script value parameter-name slot. The raw reference still
+                    // contains that placeholder; it is not the final parameter name.
+                    if String.IsNullOrWhiteSpace paramName || isUnresolvedParameter then
                         parameterNames
                     else
                         paramName :: parameterNames

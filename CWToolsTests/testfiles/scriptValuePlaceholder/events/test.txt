@@ -1,0 +1,26 @@
+namespace = dynamic_parameter
+
+country_event = {
+    is_triggered_only = yes
+    option = {
+        dynamic_parameter_effect = {
+            percent_type = hull
+        }
+        while = {
+            count = value:dynamic_parameter|hull|yes|percent|1.0|
+            set_country_flag = yes
+        }
+    }
+    trigger = {
+        test_value = value:dynamic_parameter|hull|yes|percent|1.0|
+        test_value = value:dynamic_parameter|$percent_type$|yes|percent|1.0|
+        #error
+        test_value = value:dynamic_parameter|$$broken_type$$|yes|percent|1.0|
+        #error
+        test_value = value:dynamic_parameter|wrong_type|$some_value$|percent|1.0|
+        #error
+        test_value = value:scripted_param|UNKNOWN|abs|
+        #error
+        test_value = value:scripted_param|PARAM
+    }
+}

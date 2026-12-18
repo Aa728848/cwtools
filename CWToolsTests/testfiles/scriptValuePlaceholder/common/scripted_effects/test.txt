@@ -1,0 +1,6 @@
+dynamic_parameter_effect = {
+    while = {
+        count = value:dynamic_parameter|$percent_type$|yes|percent|1.0|
+        set_country_flag = yes
+    }
+}
