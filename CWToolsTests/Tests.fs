@@ -16,8 +16,6 @@ open CWTools.Utilities.Utils
 open CWTools
 open CWTools.Validation
 open Expecto
-open Expecto.Logging
-open Expecto.Logging.Message
 open CWTools.Common
 open CWTools.Process
 open CWTools.Process.Localisation
@@ -32,11 +30,14 @@ open MBrace.FsPickler
 
 
 
-let logger = Log.create "MyTests"
-logDiag <- logger.logSimple << (event LogLevel.Verbose)
-logInfo <- logger.logSimple << (event LogLevel.Info)
-logWarning <- logger.logSimple << (event LogLevel.Warn)
-logError <- logger.logSimple << (event LogLevel.Error)
+// Expected validation diagnostics must not be written to the VSTest host console.
+// Error-level output there makes the Expecto adapter fail an otherwise passing run.
+// testWithCapturedLogs surfaces these diagnostics when a test actually fails.
+let private ignoreLog (_: string) = ()
+logDiag <- ignoreLog
+logInfo <- ignoreLog
+logWarning <- ignoreLog
+logError <- ignoreLog
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance)
 
