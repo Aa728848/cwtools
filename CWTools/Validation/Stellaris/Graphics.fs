@@ -77,6 +77,22 @@ module Graphics =
         es.AllOfTypeChildren EntityType.GraphicalCulture
         |> List.map (fun c -> c.Key, c.TagText "fallback")
 
+    // A culture may point its fallback at itself or enter a longer cycle. Stop before
+    // revisiting a culture so validation always receives a finite fallback chain.
+    let internal resolveGraphicalCultureFallbacks (cultures: (string * string) list) =
+        let cultureMap =
+            cultures
+            |> List.filter (fun (_, fallback) -> fallback <> "")
+            |> Map.ofList
+
+        let rec fallbackChain current visited =
+            match Map.tryFind current cultureMap with
+            | Some fallback when not (Set.contains fallback visited) ->
+                fallback :: fallbackChain fallback (Set.add fallback visited)
+            | _ -> []
+
+        cultures |> List.map (fun (culture, _) -> culture, fallbackChain culture (Set.singleton culture))
+
     let getGraphicalCultureRefs (node: Node) =
         node.Childs "graphical_culture"
         |> Seq.collect (fun gc -> gc.LeafValues |> Seq.map (fun lv -> lv.Value.ToRawString()))
@@ -118,15 +134,7 @@ module Graphics =
             let cultures =
                 (getGraphicalCultures os @ getGraphicalCultures es)
                 |> List.distinctBy fst
-
-            let cultureMap = cultures |> List.filter (fun (_, f) -> f <> "") |> Map.ofList
-
-            let cultures =
-                cultures
-                |> List.map (fun (c, f) ->
-                    c,
-                    Seq.unfold (fun nc -> cultureMap.TryFind nc |> Option.map (fun nf -> nf, nf)) c
-                    |> List.ofSeq)
+                |> resolveGraphicalCultureFallbacks
 
             let allCultures = cultures |> List.map fst
 
@@ -164,15 +172,7 @@ module Graphics =
                         | _ -> Some true)
                     |> Option.defaultValue true)
 
-            let cultures = getGraphicalCultures os
-            let cultureMap = cultures |> List.filter (fun (_, f) -> f <> "") |> Map.ofList
-
-            let cultures =
-                cultures
-                |> List.map (fun (c, f) ->
-                    c,
-                    Seq.unfold (fun nc -> cultureMap.TryFind nc |> Option.map (fun nf -> nf, nf)) c
-                    |> List.ofSeq)
+            let cultures = getGraphicalCultures os |> resolveGraphicalCultureFallbacks
             // let assets = os.AllOfTypeChildren EntityType.GfxAsset
             //                 |> List.map (fun a -> a.TagText "name")
             //                 |> Set.ofList
@@ -201,15 +201,7 @@ module Graphics =
         fun os es ->
             let megastructures = es.AllOfTypeChildren EntityType.Megastructures
             //|> List.collect (fun a -> a.Leafs "entity" |> List.ofSeq)
-            let cultures = getGraphicalCultures os
-            let cultureMap = cultures |> List.filter (fun (_, f) -> f <> "") |> Map.ofList
-
-            let cultures =
-                cultures
-                |> List.map (fun (c, f) ->
-                    c,
-                    Seq.unfold (fun nc -> cultureMap.TryFind nc |> Option.map (fun nf -> nf, nf)) c
-                    |> List.ofSeq)
+            let cultures = getGraphicalCultures os |> resolveGraphicalCultureFallbacks
 
             let assets =
                 os.AllOfTypeChildren EntityType.GfxAsset
