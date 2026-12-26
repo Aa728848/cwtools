@@ -1052,4 +1052,67 @@ let inlineScriptTypeOwnershipAndCw274Tests =
               Expect.equal
                   files
                   (Set.ofList [ "common/districts/bad.txt"; "common/buildings/bad.txt"; "common/inline_scripts/bad_tpl.txt" ])
-                  "CW293 must report offending business files and inline_script templates while allowing outer-level field replacement" } ]
+                  "CW293 must report offending business files and inline_script templates while allowing outer-level field replacement" }
+
+          test "InlineArithmetic matches Stellaris 4.6 NMathParser behavior" {
+              let vars =
+                  Map.ofList
+                      [ "@base", "10"
+                        "@neg", "-5"
+                        "@Base", "20"
+                        "@_underscore", "7"
+                        "@non_num", "yes" ]
+
+              let eval expr = CWTools.Utilities.InlineArithmetic.tryEvaluate vars expr
+
+              // 基础四则、取模、优先级、括号、空白与数字负号前缀
+              Expect.equal (eval "2 + 3 * 4") (Some 14M) "precedence"
+              Expect.equal (eval "(2 + 3) * 4") (Some 20M) "parentheses"
+              Expect.equal (eval "10 % 3") (Some 1M) "modulo"
+              Expect.equal (eval "5.5 % 2") (Some 1.5M) "decimal modulo"
+              Expect.equal (eval "3 * -1") (Some -3M) "negative literal after operator"
+              Expect.equal (eval "2 + -4") (Some -2M) "negative literal after plus"
+              Expect.equal (eval "base - neg") (Some 15M) "subtract negative variable"
+              Expect.equal (eval "-base") (Some -10M) "negated positive variable after substitution"
+              Expect.equal (eval "Base - base") (Some 10M) "variable lookup is case-sensitive"
+              Expect.equal (eval "\tbase\n+\r\n2 ") (Some 12M) "all whitespace skipped"
+              Expect.equal (eval ".5 * 4") (Some 2M) "leading dot decimal"
+
+              // 绝对值 |...|：单层、同层并列与跨括号层级嵌套
+              Expect.equal (eval "|-5|") (Some 5M) "simple abs"
+              Expect.equal (eval "|3 - 10| % 4") (Some 3M) "abs with modulo"
+              Expect.equal (eval "|-3| + |2 - 7|") (Some 8M) "sibling abs bars at same paren depth"
+              Expect.equal (eval "|(|-3| - 5)| * 2") (Some 4M) "nested abs wrapped in parens"
+              Expect.equal (eval "|-3| - 1") (Some 2M) "binary minus after right abs bar"
+
+              // 4.6 源码中确实不支持或失败的写法（严禁误求值）
+              Expect.isNone (eval "||-3| - 5|") "same-depth nested abs fails in 4.6 NMathParser"
+              Expect.isNone (eval "-(1 + 2)") "unary minus before paren does not negate in 4.6"
+              Expect.isNone (eval "--5") "double minus does not negate in 4.6"
+              Expect.isNone (eval "-neg") "minus before negative variable becomes --5"
+              Expect.isNone (eval "+5") "unary plus is not supported in 4.6"
+              Expect.isNone (eval "10 / 0") "division by zero returns None"
+              Expect.isNone (eval "10 % 0") "modulo by zero returns None"
+              Expect.isNone (eval "2 ^ 3") "power operator unsupported"
+              Expect.isNone (eval "_underscore + 1") "leading underscore variable disallowed"
+              Expect.isNone (eval "non_num + 1") "non-numeric variable returns None"
+              Expect.isNone (eval "unknown + 1") "unknown variable returns None"
+              Expect.isNone (eval "(1 + 2") "unclosed paren returns None"
+              Expect.isNone (eval "|1 + 2") "unclosed abs bar returns None"
+
+              // STLValidation 变量校验应正确识别 |var| 与 (var % 3) 中的变量
+              let parsed =
+                  match CKParser.parseString "a = @[ |base| + (missing_var % 3) ]" "test.txt" with
+                  | Success(statements, _, _) ->
+                      STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile "test.txt") statements
+                  | Failure(err, _, _) -> failwith err
+              let res =
+                  CWTools.Validation.Stellaris.STLValidation.checkUsedVariables
+                      parsed
+                      (Set.ofList [ "@base" ])
+                      (Map.ofList [ "@base", "10" ])
+              match res with
+              | OK -> failtest "expected missing_var inside modulo expression to be reported"
+              | Invalid(_, errs) ->
+                  Expect.equal errs.Length 1 "only missing_var should be reported"
+                  Expect.stringContains errs.[0].message "@missing_var" "error should mention @missing_var" } ]

@@ -2173,90 +2173,8 @@ module LanguageFeatures =
         (filepath: string)
         (filetext: string)
         : SymbolInformation option =
-        // Simple recursive descent evaluator for @[ expr ] expressions
-        // Supports: +, -, *, /, unary minus, parentheses, decimal literals, @varName
-        let evalExpr (expr: string) (varValues: Map<string, decimal>) : decimal option =
-            let mutable pos2 = 0
-            let s = expr.Trim()
-            let len = s.Length
-
-            let skipWs () =
-                while pos2 < len && s.[pos2] = ' ' do pos2 <- pos2 + 1
-
-            let rec parseExpr () =
-                skipWs()
-                parseAddSub()
-
-            and parseAddSub () =
-                let mutable left = parseMulDiv()
-                skipWs()
-                while pos2 < len && (s.[pos2] = '+' || s.[pos2] = '-') do
-                    let op = s.[pos2]
-                    pos2 <- pos2 + 1
-                    let right = parseMulDiv()
-                    left <-
-                        match left, right with
-                        | Some l, Some r -> Some (if op = '+' then l + r else l - r)
-                        | _ -> None
-                    skipWs()
-                left
-
-            and parseMulDiv () =
-                let mutable left = parseUnary()
-                skipWs()
-                while pos2 < len && (s.[pos2] = '*' || s.[pos2] = '/') do
-                    let op = s.[pos2]
-                    pos2 <- pos2 + 1
-                    let right = parseUnary()
-                    left <-
-                        match left, right with
-                        | Some l, Some r ->
-                            if op = '/' && r = 0m then None
-                            else Some (if op = '*' then l * r else l / r)
-                        | _ -> None
-                    skipWs()
-                left
-
-            and parseUnary () =
-                skipWs()
-                if pos2 < len && s.[pos2] = '-' then
-                    pos2 <- pos2 + 1
-                    parsePrimary() |> Option.map (fun v -> -v)
-                else
-                    parsePrimary()
-
-            and parsePrimary () =
-                skipWs()
-                if pos2 >= len then None
-                elif s.[pos2] = '(' then
-                    pos2 <- pos2 + 1
-                    let v = parseExpr()
-                    skipWs()
-                    if pos2 < len && s.[pos2] = ')' then pos2 <- pos2 + 1
-                    v
-                elif System.Char.IsLetter(s.[pos2]) || s.[pos2] = '_' then
-                    // variable reference without @: varName (in @[ expr ], variables don't have @ prefix)
-                    let start = pos2
-                    while pos2 < len && (System.Char.IsLetterOrDigit(s.[pos2]) || s.[pos2] = '_' || s.[pos2] = '$') do
-                        pos2 <- pos2 + 1
-                    let varName = "@" + s.Substring(start, pos2 - start)  // Add @ when looking up
-                    varValues |> Map.tryFind varName
-                else
-                    // number
-                    let start = pos2
-                    while pos2 < len && (System.Char.IsDigit(s.[pos2]) || s.[pos2] = '.') do
-                        pos2 <- pos2 + 1
-                    if pos2 > start then
-                        match System.Decimal.TryParse(s.Substring(start, pos2 - start), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture) with
-                        | true, v -> Some v
-                        | _ -> None
-                    else
-                        pos2 <- pos2 + 1; None
-
-            parseExpr()
-
-        // Collect all scripted variable values from the resource manager
-        let getVarValues () : Map<string, decimal> =
+        // Collect all scripted variable raw string values from the resource manager
+        let getVarValueStrings () : Map<string, string> =
             try
                 resourceManager.Api.AllEntities()
                 |> Seq.filter (fun struct (e, _) ->
@@ -2268,14 +2186,21 @@ module LanguageFeatures =
                     e.entity.Leaves
                     |> Seq.choose (fun leaf ->
                         if leaf.Key.StartsWith("@") && not (leaf.Key.StartsWith("@[")) && not (leaf.Key.StartsWith(@"@\[")) then
-                            match System.Decimal.TryParse(leaf.Value.ToString(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture) with
-                            | true, v -> Some (leaf.Key, v)
-                            | _ -> None
+                            Some (leaf.Key, leaf.Value.ToString().Trim().Trim('"'))
                         else None))
                 |> Map.ofSeq
             with ex ->
                 logDiag $"getVarValues failed: %s{ex.Message}"
                 Map.empty
+
+        let toDecimalMap (rawVars: Map<string, string>) : Map<string, decimal> =
+            rawVars
+            |> Map.toSeq
+            |> Seq.choose (fun (k, raw) ->
+                match System.Decimal.TryParse(raw, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture) with
+                | true, v -> Some (k, v)
+                | _ -> None)
+            |> Map.ofSeq
 
         // Format decimal: remove trailing zeros
         let fmtDecimal (d: decimal) =
@@ -2385,7 +2310,8 @@ module LanguageFeatures =
                                     let exprMatches = expressionBlockPattern.Matches(scriptContent)
 
                                     if exprMatches.Count > 0 then
-                                        let varValues = getVarValues()
+                                        let varValueStrings = getVarValueStrings()
+                                        let varValues = toDecimalMap varValueStrings
 
                                         let results =
                                             exprMatches
@@ -2455,7 +2381,7 @@ module LanguageFeatures =
                                                         | Some v -> expr.Replace(vm.Value, fmtDecimal v)
                                                         | None -> expr) instantiated
 
-                                                match evalExpr instantiated varValues with
+                                                match CWTools.Utilities.InlineArithmetic.tryEvaluate varValueStrings instantiated with
                                                 | Some v ->
                                                     Some (exprContent, lineContext, varRefs, paramRefs, fullySubstituted, fmtDecimal v)
                                                 | None -> None)
@@ -2510,7 +2436,8 @@ module LanguageFeatures =
                     // Check if expression contains $PARAM$ placeholders
                     let paramMatches = expressionParameterPattern.Matches(exprContent)
 
-                    let varValues = getVarValues()
+                    let varValueStrings = getVarValueStrings()
+                    let varValues = toDecimalMap varValueStrings
 
                     // Try to extract parameter values from the surrounding inline_script call context
                     // e.g. inline_script = { script = path SIZE = 1 TIER = 2 }
@@ -2594,7 +2521,7 @@ module LanguageFeatures =
                                 | Some v -> expr.Replace(vm.Value, fmtDecimal v)
                                 | None -> expr) instantiated
 
-                        match evalExpr instantiated varValues with
+                        match CWTools.Utilities.InlineArithmetic.tryEvaluate varValueStrings instantiated with
                         | Some v ->
                             let res = fmtDecimal v
 

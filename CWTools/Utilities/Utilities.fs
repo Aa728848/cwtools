@@ -908,3 +908,310 @@ module NameSuggestion =
                 if state.Results.Count < MaxCachedSuggestionsPerOwner then
                     state.Results.TryAdd(value, formatted) |> ignore
                 formatted
+
+/// Stellaris 4.6 `CReader::ParseAdvancedStatementWithVariables` + `NMathParser` 对齐的内联算术求值器。
+module InlineArithmetic =
+    open System.Text
+    open System.Text.RegularExpressions
+
+    let expressionPattern =
+        Regex(@"@\[\s*([^\]]*?)\s*\]", RegexOptions.Compiled ||| RegexOptions.Singleline)
+
+    let private strictNumberStyles =
+        NumberStyles.AllowLeadingSign ||| NumberStyles.AllowDecimalPoint
+
+    let private isAsciiLetter (c: char) =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+    let private isAsciiDigit (c: char) = c >= '0' && c <= '9'
+
+    let private isValidMathChar (c: char) =
+        isAsciiDigit c
+        || match c with
+           | '%'
+           | '('
+           | ')'
+           | '*'
+           | '+'
+           | '-'
+           | '.'
+           | '/'
+           | '|' -> true
+           | _ -> false
+
+    let private tryParseStrictDecimal (text: string) =
+        if String.IsNullOrEmpty text then
+            None
+        else
+            let startIdx = if text.[0] = '-' then 1 else 0
+            if startIdx >= text.Length then
+                None
+            else
+                let mutable dotCount = 0
+                let mutable digitCount = 0
+                let mutable ok = true
+                for i = startIdx to text.Length - 1 do
+                    let c = text.[i]
+                    if isAsciiDigit c then
+                        digitCount <- digitCount + 1
+                    elif c = '.' then
+                        dotCount <- dotCount + 1
+                        if dotCount > 1 then ok <- false
+                    else
+                        ok <- false
+                if not ok || digitCount = 0 then
+                    None
+                else
+                    match Decimal.TryParse(text, strictNumberStyles, CultureInfo.InvariantCulture) with
+                    | true, value -> Some value
+                    | _ -> None
+
+    [<Struct>]
+    type private MathToken =
+        | Number of value: decimal
+        | Add
+        | Sub
+        | Mul
+        | Div
+        | Mod
+        | ParenOpen
+        | ParenClose
+        | AbsOpen
+        | AbsClose
+
+    let private tokenCode =
+        function
+        | Number _ -> 0
+        | Add -> 1
+        | Sub -> 2
+        | Mul -> 3
+        | Div -> 4
+        | Mod -> 5
+        | ParenOpen -> 6
+        | ParenClose -> 7
+        | AbsOpen -> 8
+        | AbsClose -> 9
+
+    let private opPrecedence =
+        function
+        | Add
+        | Sub -> 1
+        | Mul
+        | Div
+        | Mod -> 2
+        | _ -> 0
+
+    let private isBinaryOp =
+        function
+        | Add
+        | Sub
+        | Mul
+        | Div
+        | Mod -> true
+        | _ -> false
+
+    /// 对应 4.6 `CReader::ParseAdvancedStatementWithVariables`：先做变量替换并校验字符集。
+    let private substituteVariables (variableValues: Map<string, string>) (expression: string) =
+        let sb = StringBuilder(expression.Length)
+        let mutable i = 0
+        let mutable ok = true
+
+        while ok && i < expression.Length do
+            let c = expression.[i]
+            if isAsciiLetter c then
+                let start = i
+                i <- i + 1
+                while i < expression.Length && (isAsciiLetter expression.[i] || isAsciiDigit expression.[i] || expression.[i] = '_') do
+                    i <- i + 1
+                let name = "@" + expression.Substring(start, i - start)
+                match variableValues |> Map.tryFind name with
+                | Some raw ->
+                    let trimmed = raw.Trim().Trim('"')
+                    match tryParseStrictDecimal trimmed with
+                    | Some _ -> sb.Append(trimmed) |> ignore
+                    | None -> ok <- false
+                | None -> ok <- false
+            elif isValidMathChar c then
+                sb.Append(c) |> ignore
+                i <- i + 1
+            elif Char.IsWhiteSpace c then
+                i <- i + 1
+            else
+                ok <- false
+
+        if ok && sb.Length > 0 then Some(sb.ToString()) else None
+
+    /// 对应 4.6 `NMathParser::SolveExpression<CFixedPoint>(CString const&, ...)` 词法分析阶段。
+    let private tokenize (mathText: string) =
+        let tokens = ResizeArray<MathToken>()
+        let absDepthStack = Stack<int>()
+        let mutable parenDepth = 0
+        let mutable i = 0
+        let mutable ok = true
+
+        let prevTokenCode () =
+            if tokens.Count = 0 then -1 else tokenCode tokens.[tokens.Count - 1]
+
+        let readNumber (leadingMinus: bool) =
+            let start = i
+            if leadingMinus then i <- i + 1
+            let digitStart = i
+            while i < mathText.Length && (isAsciiDigit mathText.[i] || mathText.[i] = '.') do
+                i <- i + 1
+            if i = digitStart then
+                false
+            else
+                match tryParseStrictDecimal (mathText.Substring(start, i - start)) with
+                | Some value ->
+                    tokens.Add(Number value)
+                    true
+                | None -> false
+
+        while ok && i < mathText.Length do
+            match mathText.[i] with
+            | '%' ->
+                tokens.Add Mod
+                i <- i + 1
+            | '+' ->
+                tokens.Add Add
+                i <- i + 1
+            | '*' ->
+                tokens.Add Mul
+                i <- i + 1
+            | '/' ->
+                tokens.Add Div
+                i <- i + 1
+            | '(' ->
+                tokens.Add ParenOpen
+                parenDepth <- parenDepth + 1
+                i <- i + 1
+            | ')' ->
+                if parenDepth = 0 then
+                    ok <- false
+                else
+                    tokens.Add ParenClose
+                    parenDepth <- parenDepth - 1
+                    i <- i + 1
+            | '-' ->
+                // 仅前一个 token 为 Number(0)、')'(7) 或右 '|'(9) 时为二元减号（掩码 0x281）。
+                let prev = prevTokenCode ()
+                if prev = 0 || prev = 7 || prev = 9 then
+                    tokens.Add Sub
+                    i <- i + 1
+                else
+                    ok <- readNumber true
+            | '|' ->
+                // 同圆括号层级内第二个 '|' 总是作为右 '|' 闭合；嵌套绝对值须加括号如 |(|a| - b)|。
+                if absDepthStack.Count = 0 || absDepthStack.Peek() < parenDepth then
+                    tokens.Add AbsOpen
+                    absDepthStack.Push parenDepth
+                    i <- i + 1
+                elif absDepthStack.Peek() = parenDepth then
+                    tokens.Add AbsClose
+                    absDepthStack.Pop() |> ignore
+                    i <- i + 1
+                else
+                    ok <- false
+            | c when isAsciiDigit c || c = '.' ->
+                ok <- readNumber false
+            | _ ->
+                ok <- false
+
+        if ok && parenDepth = 0 && absDepthStack.Count = 0 && tokens.Count > 0 then
+            Some tokens
+        else
+            None
+
+    /// 对应 4.6 `NMathParser::SolveExpression<CFixedPoint>(CPdxArray const&, ...)` 调度场与 RPN 求值。
+    let private solveTokens (tokens: ResizeArray<MathToken>) =
+        let output = ResizeArray<MathToken>(tokens.Count)
+        let opStack = Stack<MathToken>()
+        let mutable ok = true
+
+        for token in tokens do
+            if ok then
+                match token with
+                | Number _ -> output.Add token
+                | (Add | Sub | Mul | Div | Mod) as op ->
+                    while opStack.Count > 0 && isBinaryOp (opStack.Peek()) && opPrecedence (opStack.Peek()) >= opPrecedence op do
+                        output.Add(opStack.Pop())
+                    opStack.Push op
+                | ParenOpen
+                | AbsOpen -> opStack.Push token
+                | ParenClose ->
+                    let mutable found = false
+                    while opStack.Count > 0 && not found do
+                        let top = opStack.Pop()
+                        if top = ParenOpen then found <- true else output.Add top
+                    if not found then ok <- false
+                | AbsClose ->
+                    let mutable found = false
+                    while opStack.Count > 0 && not found do
+                        let top = opStack.Pop()
+                        if top = AbsOpen then
+                            found <- true
+                            output.Add AbsOpen
+                        else
+                            output.Add top
+                    if not found then ok <- false
+
+        while ok && opStack.Count > 0 do
+            let top = opStack.Pop()
+            if top = ParenOpen || top = AbsOpen then ok <- false else output.Add top
+
+        if not ok then
+            None
+        else
+            try
+                let values = Stack<decimal>()
+                for token in output do
+                    if ok then
+                        match token with
+                        | Number v -> values.Push v
+                        | AbsOpen ->
+                            if values.Count < 1 then ok <- false
+                            else values.Push(abs (values.Pop()))
+                        | op when isBinaryOp op ->
+                            if values.Count < 2 then
+                                ok <- false
+                            else
+                                let r = values.Pop()
+                                let l = values.Pop()
+                                match op with
+                                | Add -> values.Push(l + r)
+                                | Sub -> values.Push(l - r)
+                                | Mul -> values.Push(l * r)
+                                | Div -> if r = 0M then ok <- false else values.Push(l / r)
+                                | Mod -> if r = 0M then ok <- false else values.Push(l % r)
+                                | _ -> ok <- false
+                        | _ -> ok <- false
+                if ok && values.Count = 1 then Some(values.Pop()) else None
+            with
+            | :? OverflowException
+            | :? DivideByZeroException -> None
+
+    /// 对 `@[ ... ]` 的内部表达式文本执行严格求值（含变量替换、+ - * / %、括号、|...| 绝对值）。
+    let tryEvaluate (variableValues: Map<string, string>) (expression: string) : decimal option =
+        if isNull expression then
+            None
+        else
+            let trimmed = expression.Trim()
+            if trimmed.Length = 0 then
+                None
+            else
+                substituteVariables variableValues trimmed
+                |> Option.bind tokenize
+                |> Option.bind solveTokens
+
+    /// 替换文本中全部可静态求值的 `@[ ... ]` 表达式，无法求值时保留原文本。
+    let evaluateExpressions (variableValues: Map<string, string>) (text: string) =
+        if String.IsNullOrEmpty text || text.IndexOf("@[", StringComparison.Ordinal) < 0 then
+            text
+        else
+            expressionPattern.Replace(
+                text,
+                MatchEvaluator(fun m ->
+                    match tryEvaluate variableValues m.Groups.[1].Value with
+                    | Some value -> value.ToString("G29", CultureInfo.InvariantCulture)
+                    | None -> m.Value)
+            )
