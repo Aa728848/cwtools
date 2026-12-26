@@ -1886,19 +1886,42 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     lookup.scriptedVariables <- scriptedVariables
                     lookup.globalScriptedVariableNames <- globalScriptedVariableNames
 
+                let mutable finalTypeDefInfo = stagedIndex.typeDefInfo
+                let mutable finalTempTypeMap = stagedIndex.tempTypeMap
+                let mutable finalTypeDefInfoForValidation = stagedIndex.typeDefInfoForValidation
+
                 let lookupSnapshot, services =
                     if semanticChanged then
+                        lookup.typeDefInfo <- stagedIndex.typeDefInfo
+                        lookup.typeDefInfoForValidation <- stagedIndex.typeDefInfoForValidation
+                        // Rebuild type-derived modifiers and dynamic subtypes when actual type definitions changed
+                        // so references like planet_building_<key>_build_speed_mult update incrementally too.
+                        if stagedIndex.semanticChanged then
+                            settings.refreshConfigAfterFirstTypesHook lookup resourceSource embeddedSettings
+                            let refreshedInfo = lookup.typeDefInfo
+                            if not (obj.ReferenceEquals(refreshedInfo, stagedIndex.typeDefInfo)) then
+                                finalTypeDefInfo <- refreshedInfo
+                                for kv in refreshedInfo do
+                                    let prevOpt = stagedIndex.typeDefInfo |> Map.tryFind kv.Key
+                                    let changed =
+                                        match prevOpt with
+                                        | Some prev -> not (obj.ReferenceEquals(prev, kv.Value))
+                                        | None -> true
+                                    if changed then
+                                        finalTempTypeMap <-
+                                            Map.add kv.Key (kv.Value |> Seq.map _.id |> createStringSet) finalTempTypeMap
+                                        finalTypeDefInfoForValidation <-
+                                            Map.add kv.Key (typeDefInfoForValidationForKey kv.Value) finalTypeDefInfoForValidation
+                                lookup.typeDefInfoForValidation <- finalTypeDefInfoForValidation
                         // Scope inference and core links are refreshed only for a
                         // real semantic delta; no-op stages retain the live services.
                         lookup.configRules <- settings.loadConfigRulesHook baseConfigRules lookup embeddedSettings
-                        lookup.typeDefInfo <- stagedIndex.typeDefInfo
-                        lookup.typeDefInfoForValidation <- stagedIndex.typeDefInfoForValidation
                         restoreGeneratedLinks resourceSource
                         let rulesWrapper = rulesWrapperFor lookup.configRules
                         let loc = currentLoc ()
                         let allFiles = currentFilesFrom resourceSource
                         let ruleValidationService, infoService, completionService =
-                            buildServices rulesWrapper stagedIndex.tempTypeMap loc allFiles
+                            buildServices rulesWrapper finalTempTypeMap loc allFiles
                         Some(clone.CreateFieldSnapshot()),
                         Some(struct (box ruleValidationService, box infoService, box completionService))
                     else
@@ -1907,9 +1930,9 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 logInfo $"Prepare scripted types: files=%d{files.Length}, semantic=%b{semanticChanged}, elapsed=%0.3f{float timer.ElapsedMilliseconds / 1000.0}s"
 
                 Some
-                    { typeDefInfo = stagedIndex.typeDefInfo
-                      tempTypeMap = stagedIndex.tempTypeMap
-                      typeDefInfoForValidation = stagedIndex.typeDefInfoForValidation
+                    { typeDefInfo = finalTypeDefInfo
+                      tempTypeMap = finalTempTypeMap
+                      typeDefInfoForValidation = finalTypeDefInfoForValidation
                       semanticChanged = semanticChanged
                       baseTypeDefInfo = stagedIndex.baseTypeDefInfo
                       baseEnumDefs = box baseEnumDefs

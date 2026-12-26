@@ -137,12 +137,18 @@ let getTypesFromDefinitions
                             | Some(mode, target) when isDefinitionInjectionCreateMode mode -> target
                             | _ -> n.Key
 
+                let definitionRange (trivia: Trivia option) (fallback: Position.range) =
+                    trivia
+                    |> Option.bind (_.originalSource)
+                    |> Option.defaultValue fallback
+
                 let result =
                     match tryDefinitionInjectionKey filterKey with
                     | Some(mode, _) when not (isDefinitionInjectionCreateMode mode) -> []
                     | _ ->
+                        let defRange = definitionRange n.Trivia n.Position
                         def.name :: subtypes
-                        |> List.map (fun s -> s, (v, key, n.Position, getExplicitLocalisationKeys n def, rawSubtypes))
+                        |> List.map (fun s -> s, (v, key, defRange, getExplicitLocalisationKeys n def, rawSubtypes))
 
                 if FieldValidators.typekeyfilter def filterKey prefixKey then
                     result
@@ -197,7 +203,12 @@ let getTypesFromDefinitions
             childres
             @ (e.LeafValues
                |> List.ofSeq
-               |> List.map (fun lv -> def.name, (v, lv.Value.ToString(), lv.Position, [], []))))
+               |> List.map (fun lv ->
+                   let lvRange =
+                       lv.Trivia
+                       |> Option.bind (_.originalSource)
+                       |> Option.defaultValue lv.Position
+                   def.name, (v, lv.Value.ToString(), lvRange, [], []))))
 
     let resDict = Dictionary<string, _>()
 

@@ -860,3 +860,112 @@ test_holder = {
                 "repeated type-index commits must keep the index equal to a full refresh"
         finally
             try Directory.Delete(folder, true) with _ -> ()
+
+[<Tests>]
+let inlineScriptTypeOwnershipAndCw274Tests =
+    testList
+        "inline_script top-level type indexing and CW274 coalescing"
+        [ test "expanded top-level definitions attribute TypeDefInfo range to Trivia.originalSource" {
+              let templateFile = "common/inline_scripts/wsg_buildings/wsg_research_building.txt"
+              let callerFile = "common/buildings/09_wsg_research_buildings.txt"
+              let templatePos = mkPos 10 0
+              let templateRange = mkRange templateFile templatePos (mkPos 15 1)
+              let callerRange = mkRange callerFile (mkPos 1 0) (mkPos 20 1)
+
+              let root = Node("root", mkZeroFile callerFile)
+              let expandedDef = Node("building_wsg_research", templateRange)
+              expandedDef.Trivia <- Some { originalSource = Some callerRange }
+              root.AllArray <- [| NodeC expandedDef |]
+
+              let entity =
+                  { filepath = callerFile
+                    logicalpath = callerFile
+                    rawEntity = root
+                    entity = root
+                    validate = true
+                    entityType = EntityType.Buildings
+                    overwrite = Overwrite.No }
+
+              let buildingDef: CWTools.Rules.TypeDefinition =
+                  { name = "building"
+                    nameField = None
+                    pathOptions =
+                      { paths = [| "common/buildings" |]
+                        pathStrict = false
+                        pathFile = None
+                        pathExtension = None }
+                    conditions = None
+                    subtypes = []
+                    typeKeyFilter = None
+                    typeKeyRegex = None
+                    rootCompletionFromSubtypes = false
+                    skipRootKey = []
+                    startsWith = None
+                    type_per_file = false
+                    keyPrefix = None
+                    warningOnly = false
+                    unique = false
+                    shouldBeReferenced = CWTools.Rules.ReferenceRequirement.RefNotRequired
+                    unknownKeyHandling = CWTools.Rules.UnknownKeyHandling.UnknownKeyError
+                    obsoleteKeys = Map.empty
+                    localisation = []
+                    graphRelatedTypes = []
+                    modifiers = [] }
+
+              let types = CWTools.Rules.RulesHelpers.getTypesFromDefinitions None [ buildingDef ] [ entity ]
+              let infos = types |> Map.tryFind "building" |> Option.defaultValue [||]
+              Expect.equal infos.Length 1 "expanded top-level definition should be indexed as a building"
+              Expect.equal infos.[0].id "building_wsg_research" "expanded key should match substituted building id"
+              Expect.equal infos.[0].range callerRange "TypeDefInfo.range should point at the caller source"
+
+              let norm (p: string) = p.Replace('\\', '/').ToLowerInvariant()
+              Expect.isTrue
+                  (TypeDefinitionSource.isInFiles norm (Set.ofList [ norm callerFile ]) infos.[0])
+                  "TypeDefinitionSource.isInFiles must match the caller business file"
+              Expect.isFalse
+                  (TypeDefinitionSource.isInFiles norm (Set.ofList [ norm templateFile ]) infos.[0])
+                  "TypeDefinitionSource.isInFiles must not attribute the expanded definition to the template file" }
+
+          test "ErrorCache coalesces repeated CW274 markers on the same template line" {
+              let templateFile = "common/inline_scripts/wsg_buildings/wsg_research_building.txt"
+              let callerA = "common/buildings/a.txt"
+              let callerB = "common/buildings/b.txt"
+              let markerRange = mkRange templateFile (mkPos 38 1) (mkPos 38 14)
+
+              let makeEntity fp =
+                  let n = Node("root", mkZeroFile fp)
+                  { filepath = fp
+                    logicalpath = fp
+                    rawEntity = n
+                    entity = n
+                    validate = true
+                    entityType = EntityType.Buildings
+                    overwrite = Overwrite.No }
+
+              let relA = { location = mkRange callerA (mkPos 1 0) (mkPos 1 10); message = "building_gray_a unexpected" }
+              let relB = { location = mkRange callerB (mkPos 2 0) (mkPos 2 10); message = "building_gray_b unexpected" }
+
+              let markerA =
+                  { code = "CW274"
+                    severity = Severity.Warning
+                    range = markerRange
+                    keyLength = 13
+                    message = "This usage of inline_script results in an error, see related"
+                    data = None
+                    relatedErrors = Some [ relA ] }
+
+              let markerB =
+                  { markerA with
+                      severity = Severity.Error
+                      relatedErrors = Some [ relA; relB ] }
+
+              let cache = ErrorCache()
+              cache.AddErrorsGeneratedByFile(makeEntity callerA, [ markerA ]) |> ignore
+              cache.AddErrorsGeneratedByFile(makeEntity callerB, [ markerB ]) |> ignore
+
+              let merged = cache.GetErrorsForFile templateFile |> Option.defaultValue []
+              let cw274s = merged |> List.filter (fun e -> e.code = "CW274")
+              Expect.equal cw274s.Length 1 "same-location CW274 markers from multiple callers should coalesce to one"
+              Expect.equal cw274s.[0].severity Severity.Error "coalesced marker must keep the most severe level"
+              let related = cw274s.[0].relatedErrors |> Option.defaultValue []
+              Expect.equal related.Length 2 "distinct relatedErrors should be preserved without duplicates" } ]

@@ -317,6 +317,34 @@ type ErrorCache() =
     let selfErrors = ConcurrentDictionary<string, HashSet<CWError>>()
 
     let monitor = new Object()
+
+    /// Merge repeated CW274 markers targeting the same source span (e.g. a shared
+    /// template line hit by multiple callers) while preserving all distinct related details.
+    let coalesceInlineMarkerErrors (errors: CWError seq) =
+        let result = ResizeArray<CWError>()
+        let markerIndex = Dictionary<struct (string * range * string), int>()
+        for error in errors do
+            if error.code = "CW274" then
+                let key = struct (error.code, error.range, error.message)
+                match markerIndex.TryGetValue key with
+                | true, idx ->
+                    let existing = result.[idx]
+                    let mergedRelated =
+                        (existing.relatedErrors |> Option.defaultValue [])
+                        @ (error.relatedErrors |> Option.defaultValue [])
+                        |> List.distinctBy (fun r -> r.location, r.message)
+                    let severity = min existing.severity error.severity
+                    result.[idx] <-
+                        { existing with
+                            severity = severity
+                            relatedErrors =
+                                if List.isEmpty mergedRelated then None else Some mergedRelated }
+                | false, _ ->
+                    markerIndex.[key] <- result.Count
+                    result.Add error
+            else
+                result.Add error
+        result |> Seq.toList
     
     /// 清理不存在文件的缓存条目，防止内存泄漏
     member this.Cleanup(existingFiles: Set<string>) =
@@ -436,15 +464,15 @@ type ErrorCache() =
     member this.GetErrorsForFile(filepath: string) =
         lock monitor (fun () ->
             match targetToErrors.TryGetValue(filepath), selfErrors.TryGetValue(filepath) with
-            | (true, errors1), (true, errors2) -> Some(Seq.append errors1 errors2 |> Seq.toList)
+            | (true, errors1), (true, errors2) -> Some(coalesceInlineMarkerErrors (Seq.append errors1 errors2))
             | (false, _), (true, errors)
-            | (true, errors), (false, _) -> Some(Seq.toList errors)
+            | (true, errors), (false, _) -> Some(coalesceInlineMarkerErrors errors)
             | _ -> None)
 
     member this.GetNonSelfErrorsForFile(entity: Entity) =
         lock monitor (fun () ->
             match targetToErrors.TryGetValue(entity.filepath) with
-            | true, cwErrors -> Some(Seq.toList cwErrors)
+            | true, cwErrors -> Some(coalesceInlineMarkerErrors cwErrors)
             | _ -> None)
 
 type ValidationManager<'T when 'T :> ComputedData>
