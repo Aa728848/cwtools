@@ -331,6 +331,67 @@ let inlineScriptCompletionRegressionTests =
                   unexpectedErrors
                   $"A # inline parameter on its own line should comment out the substituted template entry, got %A{unexpectedErrors}"
 
+          testWithCapturedLogs "nested inline CW274 preserves underlying error messages across layers" <| fun () ->
+              let folder =
+                  Path.Combine(Path.GetTempPath(), "cwtools-nested-cw274-" + Guid.NewGuid().ToString("N"))
+
+              try
+                  let inlineDir = Path.Combine(folder, "common", "inline_scripts", "nested")
+                  let callerDir = Path.Combine(folder, "common", "buildings")
+                  Directory.CreateDirectory inlineDir |> ignore
+                  Directory.CreateDirectory callerDir |> ignore
+
+                  let innerFilename = Path.Combine(inlineDir, "inner.txt")
+                  let middleFilename = Path.Combine(inlineDir, "middle.txt")
+                  let callerFilename = Path.Combine(callerDir, "caller.txt")
+
+                  File.WriteAllText(innerFilename, "resources = {\n\tunknown_linked_resource = 1\n}")
+                  File.WriteAllText(middleFilename, "$NAME$ = {\n\tinline_script = nested/inner\n}")
+                  File.WriteAllText(callerFilename, "inline_script = {\n\tscript = nested/middle\n\tNAME = building_demo\n}")
+
+                  let rules =
+                      "types = {
+                           type[building] = {
+                               path = \"game/common/buildings\"
+                           }
+                       }
+                       building = {
+                           resources = {
+                               category = scalar
+                           }
+                       }"
+
+                  let settings =
+                      { emptyStellarisSettings folder with
+                          rules =
+                              Some
+                                  { ruleFiles = [ "nested-cw274.cwt", rules ]
+                                    validateRules = true
+                                    debugRulesOnly = false
+                                    debugMode = false } }
+
+                  let stl = STLGame(settings) :> IGame<STLComputedData>
+                  let errors = stl.ValidateFile false callerFilename
+                  let markers = errors |> List.filter (fun error -> error.code = "CW274")
+
+                  Expect.isNonEmpty markers "Expected CW274 markers from nested inline_script expansion"
+
+                  for marker in markers do
+                      let relatedMessages =
+                          marker.relatedErrors
+                          |> Option.defaultValue []
+                          |> List.map _.message
+                      Expect.exists
+                          relatedMessages
+                          (fun msg -> msg.Contains("unknown_linked_resource", StringComparison.OrdinalIgnoreCase))
+                          $"Expected CW274 at {Path.GetFileName marker.range.FileName}:{marker.range.StartLine} to preserve underlying error message, got %A{relatedMessages}"
+                      Expect.isFalse
+                          (relatedMessages |> List.exists (fun msg -> msg.Contains("This usage of inline_script results in an error", StringComparison.OrdinalIgnoreCase)))
+                          $"Outer CW274 should not mask inner errors with a nested marker message, got %A{relatedMessages}"
+              finally
+                  if Directory.Exists folder then
+                      Directory.Delete(folder, true)
+
           testWithCapturedLogs "nested inline evaluates arithmetic script path suffixes" <| fun () ->
               let folder = "./testfiles/configtests/ruleswithglobaltests/STL/inlinescripts"
               let configtext = configFilesFromDir folder

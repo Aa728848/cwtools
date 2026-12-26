@@ -1263,14 +1263,16 @@ type RuleValidationService
         | OK, _ -> oldErrors
         | newErrors, None -> oldErrors <&&> newErrors
         | Invalid(guid, cwErrors), Some source ->
+            let sourceRelated = { location = source; message = "Related source" }
+            let markerMessage = (ErrorCodes.InlineScriptResultsInError severity).Message
+
             let updatedErrors =
                 cwErrors
                 |> List.map (fun e ->
-                    { e with
-                        relatedErrors =
-                            Some
-                                [ { location = source
-                                    message = "Related source" } ] })
+                    let mergedRelated =
+                        (e.relatedErrors |> Option.defaultValue []) @ [ sourceRelated ]
+                        |> List.distinctBy (fun r -> r.location, r.message)
+                    { e with relatedErrors = Some mergedRelated })
 
             let actualSeverity =
                 match cwErrors with
@@ -1280,15 +1282,24 @@ type RuleValidationService
             let markerError =
                 invManual (ErrorCodes.InlineScriptResultsInError actualSeverity) source "inline_script" None
 
-            let markerError =
-                { markerError with
-                    relatedErrors =
-                        Some(
-                            updatedErrors
-                            |> List.map (fun x ->
-                                { location = x.range
-                                  message = x.message })
-                        ) }
+            let outerRelated =
+                cwErrors
+                |> List.collect (fun x ->
+                    if x.code = "CW274" then
+                        let nested =
+                            x.relatedErrors
+                            |> Option.defaultValue []
+                            |> List.filter (fun r ->
+                                r.message <> "Related source" && r.message <> markerMessage)
+                        if List.isEmpty nested then
+                            [ { location = x.range; message = x.message } ]
+                        else
+                            nested
+                    else
+                        [ { location = x.range; message = x.message } ])
+                |> List.distinctBy (fun r -> r.location, r.message)
+
+            let markerError = { markerError with relatedErrors = Some outerRelated }
 
             oldErrors <&&> Invalid(nextInvalidId (), markerError :: updatedErrors)
 
