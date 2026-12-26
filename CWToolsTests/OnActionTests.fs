@@ -732,6 +732,60 @@ let lazyRefreshTests =
                   Expect.equal (names concrete.Lookup.effects) (afterFirstRefresh |> List.filter (fun (_, kind) -> kind = EffectType.Effect)) "reverting the edits restores the effects"
               finally
                   (concrete :> IDisposable).Dispose()
+                  if Directory.Exists root then Directory.Delete(root, true)
+
+          testWithCapturedLogs "scripted edits keep the links a full refresh generates"
+          <| fun () ->
+              let effectsPath = Path.Combine("common", "scripted_effects", "link_effects.txt")
+              let triggersPath = Path.Combine("common", "scripted_triggers", "link_triggers.txt")
+              let eventsPath = Path.Combine("events", "link_events.txt")
+              let effectsText = "link_effect = { set_country_flag = link_flag }"
+              let triggersText = "link_trigger = { has_country_flag = link_flag }"
+              let root, concrete =
+                  createGame
+                      [ effectsPath, effectsText
+                        triggersPath, triggersText
+                        eventsPath,
+                        "namespace = links\ncountry_event = { id = links.1 hide_window = yes is_triggered_only = yes immediate = { save_event_target_as = link_country capital_scope = { save_event_target_as = link_planet } } }" ]
+              let game = concrete :> IGame<STLComputedData>
+              let links () =
+                  concrete.Lookup.allCoreLinks
+                  |> List.choose (function
+                      | :? ScopedEffect as link -> Some(link.Name.GetString(), link.Type, link.Scopes, link.Target)
+                      | _ -> None)
+                  |> List.sortBy (fun (name, kind, _, _) -> name, kind)
+              let targetOf name =
+                  links () |> List.tryPick (fun (link, _, _, target) -> if link = "event_target:" + name then target else None)
+              let commit (staged: StagedScriptedTypes option) =
+                  Expect.isSome staged "the edit must be staged incrementally"
+                  Expect.isTrue staged.Value.semanticChanged "the fixture edit must change semantics"
+                  Expect.isTrue (game.CommitScriptedTypes staged.Value) "the edit must commit incrementally"
+              let edit relativePath text =
+                  let path = Path.Combine(root, relativePath)
+                  game.PrepareUpdateFileInteractive path (Some text) |> game.CommitUpdateFileInteractive |> ignore
+                  game.PrepareScriptedTypes([ path ], true) |> commit
+              let matchesFullRefresh name =
+                  let incremental = links ()
+                  let targets = targetOf "link_country", targetOf "link_planet"
+                  game.PrepareRefreshCaches() |> Option.get |> game.CommitRefreshCaches |> fun committed -> Expect.isTrue committed "refresh must commit"
+                  Expect.equal targets (Some(scopeManager.ParseScope () "Country"), Some(scopeManager.ParseScope () "Planet")) $"{name} keeps exact saved target scopes"
+                  Expect.equal incremental (links ()) $"{name} must leave the links of a full refresh"
+              try
+                  matchesFullRefresh "initial load"
+                  edit effectsPath (effectsText + "\nadded_effect = { set_country_flag = x }")
+                  matchesFullRefresh "a scripted effect edit"
+                  edit triggersPath (triggersText + "\nadded_trigger = { has_country_flag = x }")
+                  matchesFullRefresh "a scripted trigger edit"
+                  // Consecutive edits without a refresh in between must not lose or stack links.
+                  edit effectsPath effectsText
+                  edit triggersPath triggersText
+                  matchesFullRefresh "consecutive edits"
+                  let removed = Path.Combine(root, triggersPath)
+                  File.Delete removed
+                  game.PrepareFileDeletion([ removed ], true) |> Option.get |> game.CommitFileDeletion |> ignore
+                  matchesFullRefresh "a scripted file deletion"
+              finally
+                  (concrete :> IDisposable).Dispose()
                   if Directory.Exists root then Directory.Delete(root, true) ]
 
 [<Tests>]

@@ -695,8 +695,7 @@ module STLGameFunctions =
         let eventTargetLinks = updateEventTargetLinks embedded
         let eventTargetLinkNames = HashSet<StringToken>(eventTargetLinks |> Seq.map _.Name.normal)
 
-        // Value links indexed from data stay: this hook also runs for incremental commits,
-        // which do not generate them again.
+        // Value links indexed from data stay, because not every caller generates them again.
         let triggersWithValueTriggers =
             addValueTriggersToTriggers rules lookup
             |> List.filter (fun trigger ->

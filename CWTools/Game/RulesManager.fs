@@ -1608,6 +1608,12 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 logDiag $"Refresh scripted types used normalised entity lookup fallback for %s{path}"
             fallback
 
+    /// `loadConfigRulesHook` leaves only the links embedded in the rules. Generate the data links
+    /// and saved event target scopes again with the hook a full refresh ends with; without them,
+    /// `event_target:` scopes stay unknown until the next full refresh.
+    let restoreGeneratedLinks (resourceSource: IResourceAPI<'T>) =
+        settings.refreshConfigAfterVarDefHook lookup resourceSource embeddedSettings
+
     let refreshScriptedTypes (files: string list) (typeKeys: string list) =
         let timer = System.Diagnostics.Stopwatch.StartNew()
         let typeKeys = typeKeys |> List.distinct
@@ -1676,6 +1682,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     Map.add typeKey (createStringSet ids) acc)
                 tempTypeMap
         lookup.typeDefInfoForValidation <- typeDefInfoForValidationFrom lookup.typeDefInfo
+        restoreGeneratedLinks resources
 
         let scriptedVariables, globalScriptedVariableNames =
             resources.AllEntities() |> Seq.toList |> scriptedVariableContributions
@@ -1886,6 +1893,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         lookup.configRules <- settings.loadConfigRulesHook baseConfigRules lookup embeddedSettings
                         lookup.typeDefInfo <- stagedIndex.typeDefInfo
                         lookup.typeDefInfoForValidation <- stagedIndex.typeDefInfoForValidation
+                        restoreGeneratedLinks resourceSource
                         let rulesWrapper = rulesWrapperFor lookup.configRules
                         let loc = currentLoc ()
                         let allFiles = currentFilesFrom resourceSource
