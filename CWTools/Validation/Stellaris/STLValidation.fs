@@ -1905,3 +1905,55 @@ module STLValidation =
             match errors with
             | [] -> OK
             | errors -> Invalid(Guid.NewGuid(), errors)
+
+    /// Stellaris 4.6 string-list fields parsed by CReader::ReadUniform<CString> or CDistrictType::ReadMember
+    /// convert_to loop, neither of which checks token 0x438 (inline_script) / CreateInlineScriptReader.
+    /// Replacing the entire field block from its parent definition via inline_script remains valid.
+    let inlineScriptUnsupportedListKeys =
+        System.Collections.Generic.HashSet<string>(
+            [| "convert_to"
+               "building_sets"
+               "upgrades"
+               "prerequisites"
+               "zone_slots"
+               "size_restriction"
+               "class_restriction"
+               "tags"
+               "ai_tags"
+               "point_defence_targets" |],
+            StringComparer.OrdinalIgnoreCase
+        )
+
+    let validateInlineScriptInsideStringList: STLStructureValidator =
+        let rec collectErrors (node: Node) (acc: CWError list) =
+            let isListNode = inlineScriptUnsupportedListKeys.Contains node.Key
+            let mutable current = acc
+
+            for child in node.AllArray do
+                match child with
+                | NodeC n ->
+                    if isListNode && n.Key.Equals("inline_script", StringComparison.OrdinalIgnoreCase) then
+                        current <-
+                            invManual (ErrorCodes.InlineScriptInsideStringListUnsupported node.Key) n.Position "inline_script" None
+                            :: current
+                    current <- collectErrors n current
+                | LeafC l ->
+                    if isListNode && l.Key.Equals("inline_script", StringComparison.OrdinalIgnoreCase) then
+                        current <-
+                            invManual (ErrorCodes.InlineScriptInsideStringListUnsupported node.Key) l.Position "inline_script" None
+                            :: current
+                | _ -> ()
+
+            current
+
+        fun _ es ->
+            let errors =
+                es.Raw
+                |> List.collect (fun struct (entity, _) ->
+                    match collectErrors entity.rawEntity [] with
+                    | [] -> []
+                    | list -> list |> List.rev)
+
+            match errors with
+            | [] -> OK
+            | errors -> Invalid(Guid.NewGuid(), errors)

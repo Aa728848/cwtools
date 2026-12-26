@@ -1010,4 +1010,46 @@ let inlineScriptTypeOwnershipAndCw274Tests =
               Expect.equal
                   files
                   (Set.ofList [ "common/component_templates/bad.txt"; "common/on_actions/bad.txt" ])
-                  "CW292 must point to the offending unsupported folders and skip nested or supported ones" } ]
+                  "CW292 must point to the offending unsupported folders and skip nested or supported ones" }
+
+          test "CW293 flags inline_script only inside unsupported string-list fields" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let badConvertTo = parseEntity "common/districts/bad.txt" "district_x = { convert_to = { inline_script = foo/bar } }"
+              let badBuildingSets = parseEntity "common/buildings/bad.txt" "building_x = { building_sets = { inline_script = { script = foo/bar } } }"
+              let badTemplate = parseEntity "common/inline_scripts/bad_tpl.txt" "upgrades = { inline_script = foo/bar }"
+              let goodOuterBlock = parseEntity "common/buildings/good.txt" "building_x = { inline_script = \"buildings/wg_building_sets_all\" }"
+              let goodSibling = parseEntity "common/districts/good.txt" "district_x = { convert_to = { district_city } inline_script = { script = wsg_districts/sub/extra } }"
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateInlineScriptInsideStringList
+                      (makeSet [])
+                      (makeSet [ badConvertTo; badBuildingSets; badTemplate; goodOuterBlock; goodSibling ])
+
+              let errors =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              Expect.equal errors.Length 3 "only inline_script directly inside unsupported string-list fields should emit CW293"
+              Expect.isTrue (errors |> List.forall (fun e -> e.code = "CW293" && e.severity = Severity.Error)) "all emitted diagnostics must be CW293 errors"
+              let files = errors |> List.map (fun e -> e.range.FileName) |> Set.ofList
+              Expect.equal
+                  files
+                  (Set.ofList [ "common/districts/bad.txt"; "common/buildings/bad.txt"; "common/inline_scripts/bad_tpl.txt" ])
+                  "CW293 must report offending business files and inline_script templates while allowing outer-level field replacement" } ]

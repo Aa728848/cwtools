@@ -614,6 +614,16 @@ type ErrorCodes =
                     "Top-level inline_script is not supported in '%s' (Stellaris 4.6 loader does not handle inline_script at root scope); place the outer definition block in this file and use inline_script inside it"
                     folder }
 
+    static member InlineScriptInsideStringListUnsupported =
+        fun (field: string) ->
+            { ID = "CW293"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "inline_script is not supported inside string list '%s' (Stellaris 4.6 ReadUniform<CString>/list loop treats it as a literal ID instead of expanding); move inline_script outside to replace the whole '%s = { ... }' block"
+                    field
+                    field }
+
     static member LocInvalidChars =
         fun key ->
             { ID = "CW275"
