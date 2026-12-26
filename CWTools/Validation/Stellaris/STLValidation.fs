@@ -1854,3 +1854,54 @@ module STLValidation =
             match errors with
             | [] -> OK
             | errors -> Invalid(Guid.NewGuid(), errors)
+
+    /// Stellaris 4.6 script folders whose root-level CReader loop does not check token 0x438
+    /// (inline_script) / call CreateInlineScriptReader. Verified against the 4.6 decompilation.
+    /// Nested inline_script inside definition blocks in these folders still expands normally.
+    let unsupportedTopLevelInlineScriptDirs =
+        [| "common/solar_system_initializers"
+           "common/start_screen_messages"
+           "common/component_templates"
+           "common/global_ship_designs"
+           "common/scripted_variables"
+           "common/random_names/base"
+           "common/section_templates"
+           "common/component_sets"
+           "common/species_names"
+           "common/random_names"
+           "common/scripted_loc"
+           "common/game_rules"
+           "common/on_actions"
+           "common/defines"
+           "common/colors" |]
+
+    let private tryMatchUnsupportedTopLevelInlineDir (logicalPath: string) =
+        let normalized = logicalPath.Replace('\\', '/').TrimStart('/')
+        unsupportedTopLevelInlineScriptDirs
+        |> Array.tryFind (fun dir ->
+            normalized.StartsWith(dir + "/", StringComparison.OrdinalIgnoreCase))
+
+    let validateTopLevelInlineScriptUnsupported: STLStructureValidator =
+        fun _ es ->
+            let errors =
+                es.Raw
+                |> List.collect (fun struct (entity, _) ->
+                    if isInlineScriptFile entity.logicalpath then
+                        []
+                    else
+                        match tryMatchUnsupportedTopLevelInlineDir entity.logicalpath with
+                        | None -> []
+                        | Some folder ->
+                            let rawRoot = entity.rawEntity
+                            rawRoot.AllArray
+                            |> Array.choose (function
+                                | NodeC n when n.Key.Equals("inline_script", StringComparison.OrdinalIgnoreCase) ->
+                                    Some(invManual (ErrorCodes.TopLevelInlineScriptUnsupported folder) n.Position "inline_script" None)
+                                | LeafC l when l.Key.Equals("inline_script", StringComparison.OrdinalIgnoreCase) ->
+                                    Some(invManual (ErrorCodes.TopLevelInlineScriptUnsupported folder) l.Position "inline_script" None)
+                                | _ -> None)
+                            |> Array.toList)
+
+            match errors with
+            | [] -> OK
+            | errors -> Invalid(Guid.NewGuid(), errors)

@@ -2675,7 +2675,8 @@ type STLGame(setupSettings: StellarisSettings) =
                   validateNestedScopeIteration, "nestediteration"
                   validateZeroFactorInWeightModifier, "zerofactor"
                   validateCrossScopeVariableInLoop, "crossscopevar"
-                  validateDuplicateScopeChaining, "dupscopechain" ]
+                  validateDuplicateScopeChaining, "dupscopechain"
+                  validateTopLevelInlineScriptUnsupported, "toplevelinlinescript" ]
           globalValidators =
             [ validateVariables, "var"
               validateShipDesigns, "designs"

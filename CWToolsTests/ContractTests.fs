@@ -968,4 +968,46 @@ let inlineScriptTypeOwnershipAndCw274Tests =
               Expect.equal cw274s.Length 1 "same-location CW274 markers from multiple callers should coalesce to one"
               Expect.equal cw274s.[0].severity Severity.Error "coalesced marker must keep the most severe level"
               let related = cw274s.[0].relatedErrors |> Option.defaultValue []
-              Expect.equal related.Length 2 "distinct relatedErrors should be preserved without duplicates" } ]
+              Expect.equal related.Length 2 "distinct relatedErrors should be preserved without duplicates" }
+
+          test "CW292 flags top-level inline_script only in unsupported 4.6 folders" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let badBlock = parseEntity "common/component_templates/bad.txt" "inline_script = { script = foo/bar }"
+              let badLeaf = parseEntity "common/on_actions/bad.txt" "inline_script = foo/bar"
+              let goodNested = parseEntity "common/component_templates/good.txt" "utility_component_template = { key = \"t\" inline_script = { script = foo/bar } }"
+              let goodBuilding = parseEntity "common/buildings/good.txt" "inline_script = { script = wsg_buildings/wsg_research_building }"
+              let goodEvent = parseEntity "events/good.txt" "inline_script = { script = wsg_events/wsg_ranking_notice_event }"
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateTopLevelInlineScriptUnsupported
+                      (makeSet [])
+                      (makeSet [ badBlock; badLeaf; goodNested; goodBuilding; goodEvent ])
+
+              let errors =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              Expect.equal errors.Length 2 "only top-level inline_script in unsupported folders should emit CW292"
+              Expect.isTrue (errors |> List.forall (fun e -> e.code = "CW292" && e.severity = Severity.Error)) "all emitted diagnostics must be CW292 errors"
+              let files = errors |> List.map (fun e -> e.range.FileName) |> Set.ofList
+              Expect.equal
+                  files
+                  (Set.ofList [ "common/component_templates/bad.txt"; "common/on_actions/bad.txt" ])
+                  "CW292 must point to the offending unsupported folders and skip nested or supported ones" } ]

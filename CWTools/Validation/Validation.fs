@@ -605,6 +605,15 @@ type ErrorCodes =
               Severity = severity
               Message = "This usage of inline_script results in an error, see related" }
 
+    static member TopLevelInlineScriptUnsupported =
+        fun (folder: string) ->
+            { ID = "CW292"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Top-level inline_script is not supported in '%s' (Stellaris 4.6 loader does not handle inline_script at root scope); place the outer definition block in this file and use inline_script inside it"
+                    folder }
+
     static member LocInvalidChars =
         fun key ->
             { ID = "CW275"
