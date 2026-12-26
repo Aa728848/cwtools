@@ -280,7 +280,7 @@ module CK2GameFunctions =
         lookup.typeDefInfo <- createLandedTitleTypes lookup lookup.typeDefInfo |> addModifiersAsTypes lookup
 
         lookup.allCoreLinks <-
-            lookup.triggers
+            triggersWithoutGeneratedLinks lookup
             @ lookup.effects
             @ updateEventTargetLinks embeddedSettings
             @ addDataEventTargetLinks lookup embeddedSettings false
@@ -291,7 +291,7 @@ module CK2GameFunctions =
         (embeddedSettings: EmbeddedSettings)
         =
         lookup.allCoreLinks <-
-            lookup.triggers
+            triggersWithoutGeneratedLinks lookup
             @ lookup.effects
             @ updateEventTargetLinks embeddedSettings
             @ addDataEventTargetLinks lookup embeddedSettings false

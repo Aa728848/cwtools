@@ -210,6 +210,8 @@ module rec NewScope =
         let mutable dict = Dictionary<string, Scope>(StringComparer.OrdinalIgnoreCase)
         let mutable reverseDict = Dictionary<Scope, ScopeInput>()
         let mutable groupDict = Map<string, Scope list>(Seq.empty)
+        // One shared instance: effects and links keep this list for their whole lifetime.
+        let mutable allScopes: Scope list = []
         let mutable complexEquality = false
         let mutable matchesSet = Set<struct (Scope * Scope)>(Seq.empty)
         let mutable dataTypeMap = Map<Scope, string>(Seq.empty)
@@ -269,6 +271,7 @@ module rec NewScope =
                 | None -> ()
 
             scopes |> Array.iter addScope
+            allScopes <- reverseDict.Keys |> List.ofSeq
 
             let addScopeSubset (newScope: ScopeInput) =
                 newScope.isSubscopeOf
@@ -297,7 +300,7 @@ module rec NewScope =
                 log (sprintf "Unexpected scope %O" scope.Tag)
                 ""
 
-        member this.AllScopes = reverseDict.Keys |> List.ofSeq
+        member this.AllScopes = allScopes
         member this.AnyScope = anyScope
         member this.InvalidScope = invalidScope
         member this.ParseScope = parseScope

@@ -50,6 +50,25 @@ type LocalisationManager<'T when 'T :> ComputedData>
         this.GetLocalisationAPIs()
         |> List.choose (fun struct (validate, api) -> if validate then Some api else None)
 
+    /// A parsed file keeps the entries of every language it contains. When it has none for a
+    /// configured language, answer from this stand-in so the unreachable entries can be freed.
+    let releaseIfEmpty (api: ILocalisationAPI) =
+        if api.GetKeys.Length = 0 && Seq.isEmpty api.GetEntries then
+            let results = api.Results
+            let lang = api.GetLang
+            let values = api.Values
+
+            { new ILocalisationAPI with
+                member _.Results = results
+                member _.Values = values
+                member _.GetKeys = [||]
+                member _.GetDesc key = key
+                member _.GetLang = lang
+                member _.ValueMap = Map.empty
+                member _.GetEntries = Seq.empty }
+        else
+            api
+
     let parseLocFile (locFile: FileWithContentResource) =
         if
             locFile.overwrite <> Overwrite.Overwritten
@@ -61,7 +80,8 @@ type LocalisationManager<'T when 'T :> ComputedData>
 
             Some(
                 langs
-                |> Array.map (fun lang -> (locFile.filepath, lang), struct (locFile.validate, locService.Api(lang)))
+                |> Array.map (fun lang ->
+                    (locFile.filepath, lang), struct (locFile.validate, releaseIfEmpty (locService.Api lang)))
             )
         else
             None

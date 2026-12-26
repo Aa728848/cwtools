@@ -255,7 +255,7 @@ module EU4GameFunctions =
         lookup.typeDefInfo <- lookup.typeDefInfo |> addModifiersAsTypes lookup
 
         lookup.allCoreLinks <-
-            lookup.triggers
+            triggersWithoutGeneratedLinks lookup
             @ lookup.effects
             @ updateEventTargetLinks embeddedSettings
             @ addDataEventTargetLinks lookup embeddedSettings false
@@ -266,7 +266,7 @@ module EU4GameFunctions =
         (embeddedSettings: EmbeddedSettings)
         =
         lookup.allCoreLinks <-
-            lookup.triggers
+            triggersWithoutGeneratedLinks lookup
             @ lookup.effects
             @ updateEventTargetLinks embeddedSettings
             @ addDataEventTargetLinks lookup embeddedSettings false

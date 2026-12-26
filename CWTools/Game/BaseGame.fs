@@ -170,6 +170,10 @@ type CWToolsGameBase<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         member _.ValidateLocalisationFiles files = game.ValidateIncrementalLocalisationFiles files
         member _.RemoveLocalisationFile filepath = game.RemoveIncrementalLocalisationFile filepath
 
+    interface IBatchReferenceLookup with
+        member _.PrepareRefsByType definitions =
+            prepareRefsByType game.ResourceManager game.InfoService definitions
+
     interface ISemanticDeltaProvider with
         member _.SemanticSignatureForFile filepath = game.SemanticSignatureForFile filepath
 

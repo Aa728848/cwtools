@@ -1043,12 +1043,16 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             let isUnresolvedScope (scope: Scope) =
                 scope.Equals(settings.anyScope) || scope.Equals(scopeManager.InvalidScope)
 
+            let oneToOneScopeNames =
+                settings.oneToOneScopesNames |> List.map _.ToUpperInvariant() |> Set.ofList
+
             // Scripted effects execute inline. InfoService describes the definition's
             // relative scope frames; replay only the frames introduced below its root
             // over the caller context. This preserves rule-driven iterators as well as
             // relative FROM/FROMFROM cursors and PREV's restored frame stack.
-            let materializeScriptedContext
-                (callContext: ScopeContext)
+            // The frames depend only on the expanded definition, so they are captured once
+            // and replayed for every caller scope.
+            let captureScriptedFrames
                 (expandedRoot: Node)
                 (rootContext: ScopeContext)
                 (staticContext: ScopeContext)
@@ -1064,19 +1068,23 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                     |> List.rev
 
                 let nearestExplicitScope =
-                    let names = settings.oneToOneScopesNames |> List.map _.ToUpperInvariant() |> Set.ofList
-
                     expandedPathToPosition expandedRoot pos
                     |> List.rev
                     |> List.tryFind (fun node ->
                         let key = node.Key.ToUpperInvariant()
 
-                        names.Contains key
+                        oneToOneScopeNames.Contains key
                         || key.StartsWith("EVENT_TARGET:", StringComparison.Ordinal)
                         || key.StartsWith("PARAMETER:", StringComparison.Ordinal))
                     |> Option.map (fun node -> node.Key.ToUpperInvariant())
 
-                let mutable previousStaticDepth = rootContext.FromDepth
+                struct (introducedFrames, rootContext.FromDepth, (nearestExplicitScope = Some "ROOT"))
+
+            let materializeScriptedContext
+                (callContext: ScopeContext)
+                (struct (introducedFrames: (Scope * int) list, rootFromDepth: int, usesRootScope: bool))
+                =
+                let mutable previousStaticDepth = rootFromDepth
                 let mutable previousActualDepth = callContext.FromDepth
                 let mutable actualContext = callContext
 
@@ -1099,7 +1107,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                                 if FromPath.usesFixedSlots callContext.FromDepth then staticDepth else actualDepth
 
                             callContext.GetFrom fromIndex
-                        elif nearestExplicitScope = Some "ROOT" then
+                        elif usesRootScope then
                             callContext.Root
                         else
                             settings.anyScope
@@ -1135,7 +1143,7 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 |> Seq.fold (fun definitions (name, definition) -> Map.add name definition definitions) typedScriptedDefinitions
 
             if Map.isEmpty scriptedDefinitions then
-                Seq.empty
+                ResizeArray()
             else
                 let scriptedDefNames =
                     let hs = HashSet<string>(scriptedDefinitions.Count, StringComparer.OrdinalIgnoreCase)
@@ -1268,151 +1276,147 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                         if concrete.Count = 0 then None else Some(name, concrete))
                     |> Map.ofSeq
 
-                let onlyConcreteEventTargets
-                    (callContext: ScopeContext)
-                    (expandedEntity: Entity)
-                    (expandedNode: Node)
-                    (savedTargets: ResizeArray<string * range * Scope>)
-                    =
-                    let rootContext =
-                        infoContextAtPosition expandedEntity expandedNode.Position
-                        |> Option.defaultValue settings.defaultContext
-
-                    savedTargets
-                    |> Seq.choose (fun (name, position, _) ->
-                        if String.IsNullOrWhiteSpace name || name.IndexOf('$') >= 0 then
-                            None
-                        else
-                            let resolvedScope =
-                                infoContextAtPosition expandedEntity position
-                                |> Option.map (fun staticContext ->
-                                    materializeScriptedContext callContext expandedNode rootContext staticContext position)
-                                |> Option.defaultValue callContext
-                                |> _.CurrentScope
-
-                            Some(name, position, resolvedScope))
-                    |> Seq.toList
-
+                // Everything an expansion result reads from its caller: the cursor of FROM, the
+                // FROM slots, ROOT and the current scope. Frames below the current one are never
+                // consulted, so including them would only multiply identical expansions.
                 let contextKey (context: ScopeContext) =
                     String.concat
                         "|"
                         [ context.Root.ToString()
                           context.CurrentScope.ToString()
                           string context.FromDepth
-                          context.From |> List.map string |> String.concat ","
-                          context.Scopes |> List.map string |> String.concat ","
-                          context.FromDepthStack |> List.map string |> String.concat "," ]
+                          context.From |> List.map string |> String.concat "," ]
 
-                let rec collectFromScriptedEffect depth name parameters (callContext: ScopeContext) (visited: Set<string>) =
-                    if depth > 12 then
-                        []
-                    else
-                        let nameKey = lower name
-                        let visitedKey = nameKey + "|" + canonicalParams parameters + "|" + contextKey callContext
+                // The parts of an expanded definition that do not depend on the caller scope.
+                // The substituted clone itself is not retained.
+                let analyseDefinition name parameters =
+                    scriptedDefinitions
+                    |> Map.tryFind name
+                    |> Option.map (fun (definitionEntity, definitionNode) ->
+                        // Most calls pass no parameters. Avoid a deep clone and a
+                        // second tree walk when parameter substitution is a no-op.
+                        let expandedNode =
+                            if List.isEmpty parameters then
+                                definitionNode
+                            else
+                                let cloned = STLProcess.cloneNode definitionNode
+                                replaceNodeScriptedParameters parameters cloned
+                                cloned
 
-                        if visited.Contains visitedKey then
-                            []
+                        let rootNode = Node("root")
+                        rootNode.AllArray <- [| NodeC expandedNode |]
+
+                        let expandedEntity =
+                            { definitionEntity with
+                                rawEntity = rootNode
+                                entity = rootNode }
+
+                        let variables =
+                            tempInfoService.GetDefinedVariables expandedEntity |> onlyConcreteValues
+
+                        let savedTargets =
+                            if Set.contains name directTargetSavingEffects then
+                                tempInfoService.GetSavedEventTargets expandedEntity
+                                |> Seq.filter (fun (target, _, _) ->
+                                    not (String.IsNullOrWhiteSpace target) && target.IndexOf('$') < 0)
+                                |> Seq.toList
+                            else
+                                []
+
+                        let nestedCalls = findNestedCalls expandedNode
+
+                        if savedTargets.IsEmpty && nestedCalls.IsEmpty then
+                            variables, [], []
                         else
-                            let newVisited = visited.Add visitedKey
-                            match Map.tryFind nameKey scriptedDefinitions with
-                            | None -> []
-                            | Some(definitionEntity, definitionNode) ->
-                                // Most calls pass no parameters. Avoid a deep clone and a
-                                // second tree walk when parameter substitution is a no-op.
-                                let expandedNode =
-                                    if List.isEmpty parameters then
-                                        definitionNode
-                                    else
-                                        let cloned = STLProcess.cloneNode definitionNode
-                                        replaceNodeScriptedParameters parameters cloned
-                                        cloned
+                            let rootContext =
+                                infoContextAtPosition expandedEntity expandedNode.Position
+                                |> Option.defaultValue settings.defaultContext
 
-                                let rootNode = Node("root")
-                                rootNode.AllArray <- [| NodeC expandedNode |]
+                            let framesAt position =
+                                infoContextAtPosition expandedEntity position
+                                |> Option.map (fun staticContext ->
+                                    captureScriptedFrames expandedNode rootContext staticContext position)
 
-                                let expandedEntity =
-                                    { definitionEntity with
-                                        rawEntity = rootNode
-                                        entity = rootNode }
+                            variables,
+                            savedTargets |> List.map (fun (target, position, _) -> target, position, framesAt position),
+                            nestedCalls
+                            |> List.map (fun (nestedName, nestedParams, position) ->
+                                lower nestedName, nestedParams, framesAt position))
 
-                                let direct =
-                                    tempInfoService.GetDefinedVariables expandedEntity
-                                    |> onlyConcreteValues
-
-                                let directEventTargets =
-                                    if Set.contains (lower name) directTargetSavingEffects then
-                                        tempInfoService.GetSavedEventTargets expandedEntity
-                                        |> onlyConcreteEventTargets callContext expandedEntity expandedNode
-                                    else
-                                        []
-
-                                // The definition's root context is invariant for every nested
-                                // call. Skip it completely when there are no nested calls.
-                                let nested =
-                                    match findNestedCalls expandedNode with
-                                    | [] -> []
-                                    | nestedCalls ->
-                                        let rootContext =
-                                            infoContextAtPosition expandedEntity expandedNode.Position
-                                            |> Option.defaultValue settings.defaultContext
-
-                                        nestedCalls
-                                        |> List.collect (fun (nestedName, nestedParams, nestedPosition) ->
-                                            let nestedContext =
-                                                infoContextAtPosition expandedEntity nestedPosition
-                                                |> Option.map (fun staticContext ->
-                                                    materializeScriptedContext
-                                                        callContext
-                                                        expandedNode
-                                                        rootContext
-                                                        staticContext
-                                                        nestedPosition)
-                                                |> Option.defaultValue callContext
-
-                                            collectFromScriptedEffect (depth + 1) nestedName nestedParams nestedContext newVisited)
-
-                                (direct, directEventTargets) :: nested
-
-                // Top-level calls with the same effect, parameters and context produce
-                // identical expansions. Reuse them across the reference-based and
-                // scope-aware passes; nested calls keep their own visited set.
-                let topLevelExpansions =
-                    ConcurrentDictionary<
-                        string,
-                        Lazy<(Map<string, ResizeArray<string * range>> * (string * range * Scope) list) list>
-                     >(256, 1024, StringComparer.Ordinal)
-
-                let collectFromTopLevel name parameters callContext =
-                    let key = lower name + "|" + canonicalParams parameters + "|" + contextKey callContext
-
-                    match topLevelExpansions.TryGetValue key with
+                let memoize (cache: ConcurrentDictionary<string, Lazy<'Value>>) key compute =
+                    match cache.TryGetValue key with
                     | true, cached -> cached.Value
                     | false, _ ->
-                        let cached =
-                            topLevelExpansions.GetOrAdd(
+                        cache
+                            .GetOrAdd(
                                 key,
                                 fun _ ->
-                                    System.Lazy<_>(
-                                        (fun () -> collectFromScriptedEffect 0 name parameters callContext Set.empty),
+                                    Lazy<'Value>(
+                                        Func<'Value> compute,
                                         System.Threading.LazyThreadSafetyMode.ExecutionAndPublication
                                     )
                             )
+                            .Value
 
-                        cached.Value
+                let definitionCache = ConcurrentDictionary<string, Lazy<_>>(StringComparer.Ordinal)
 
-                let rawReferencedExpansions =
+                let expansionCache =
+                    ConcurrentDictionary<string, Lazy<ScriptedEffectExpansion option>>(StringComparer.Ordinal)
+
+                let rec expandScriptedEffect name parameters (callContext: ScopeContext) : ScriptedEffectExpansion option =
+                    let definitionKey = name + "|" + canonicalParams parameters
+                    let key = definitionKey + "|" + contextKey callContext
+
+                    memoize expansionCache key (fun () ->
+                        memoize definitionCache definitionKey (fun () -> analyseDefinition name parameters)
+                        |> Option.map (fun (variables, savedTargets, nestedCalls) ->
+                            let contextFor frames =
+                                frames
+                                |> Option.map (materializeScriptedContext callContext)
+                                |> Option.defaultValue callContext
+
+                            { key = key
+                              variables = variables
+                              eventTargets =
+                                savedTargets
+                                |> List.map (fun (target, position, frames) ->
+                                    target, position, (contextFor frames).CurrentScope)
+                              callees =
+                                lazy
+                                    (nestedCalls
+                                     |> List.choose (fun (nestedName, nestedParams, frames) ->
+                                         expandScriptedEffect nestedName nestedParams (contextFor frames))) }))
+
+                // Top-level calls with the same effect, parameters and context produce
+                // identical expansions. Reuse them across the reference-based and
+                // scope-aware passes.
+                let topLevelExpansions =
+                    ConcurrentDictionary<string, Lazy<ScriptedEffectExpansion array>>(StringComparer.Ordinal)
+
+                let collectFromTopLevel name parameters callContext =
+                    match expandScriptedEffect (lower name) parameters callContext with
+                    | None -> [||]
+                    | Some root ->
+                        memoize topLevelExpansions root.key (fun () ->
+                            ScriptedEffectExpansion.collectReachable
+                                ScriptedEffectExpansion.MaxDepth
+                                _.key
+                                _.callees.Value
+                                root)
+
+                let referencedExpansions =
                     entityFacts
                     |> PSeq.collect (fun struct (_, scriptedEffectReferences, _) -> scriptedEffectReferences)
                     |> PSeq.filter (fun reference -> reference.referenceType = ReferenceType.TypeDef)
-                    |> PSeq.collect (fun reference ->
-                        collectFromTopLevel
-                            (reference.name.GetString())
-                            (findCallParams reference.position)
-                            settings.defaultContext
-                        |> Seq.map (fun expansion -> reference.position, expansion))
-                    |> Seq.toList
+                    |> PSeq.map (fun reference ->
+                        struct (reference.position,
+                                collectFromTopLevel
+                                    (reference.name.GetString())
+                                    (findCallParams reference.position)
+                                    settings.defaultContext))
+                    |> Seq.toArray
 
-                let scopedEventTargetExpansions =
+                let scopedExpansions =
                     allEntities
                     |> PSeq.collect (fun entity ->
                         let logicalPath = entity.logicalpath.Replace('\\', '/')
@@ -1424,12 +1428,11 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
                         calls
                         |> Seq.filter (fun (effectName, _, _) -> Set.contains (lower effectName) targetSavingEffects)
-                        |> Seq.collect (fun (effectName, parameters, position) ->
+                        |> Seq.choose (fun (effectName, parameters, position) ->
                             scriptedEffectContextAtPosition entity position
-                            |> Option.map (fun ctx -> collectFromTopLevel effectName parameters ctx)
-                            |> Option.defaultValue []
-                            |> Seq.map (fun expansion -> position, expansion)))
-                    |> Seq.toList
+                            |> Option.map (fun ctx -> struct (position, collectFromTopLevel effectName parameters ctx))))
+                    |> Seq.filter (fun struct (_, expansions) -> expansions.Length > 0)
+                    |> Seq.toArray
 
                 // The reference-based pass starts every scripted-effect call at Any and can
                 // therefore duplicate the scope-aware expansion at that call site. Drop only
@@ -1437,24 +1440,38 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
                 // significant evidence that a target is ambiguous.
                 let scopedExpansionPositions =
                     let set = HashSet<range>()
-                    for position, _ in scopedEventTargetExpansions do
+                    for struct (position, _) in scopedExpansions do
                         set.Add position |> ignore
                     set
 
-                let referencedExpansions =
-                    rawReferencedExpansions
-                    |> Seq.map (fun (callPosition, (variables, eventTargets)) ->
-                        variables,
-                        eventTargets
-                        |> List.filter (fun (_, _, scope) ->
-                            not (
-                                scope.Equals settings.anyScope
-                                && scopedExpansionPositions.Contains callPosition
-                            )))
+                // Call sites share most of their callees. The consumers below keep the first
+                // occurrence of each result, so report every expansion once per filter mode.
+                let results = ResizeArray<Map<string, ResizeArray<string * range>> * (string * range * Scope) list>()
+                let reported = HashSet<ScriptedEffectExpansion>(HashIdentity.Reference)
+                let reportedWithoutAny = HashSet<ScriptedEffectExpansion>(HashIdentity.Reference)
 
-                Seq.append referencedExpansions (scopedEventTargetExpansions |> Seq.map snd)
+                for struct (callPosition, expansions) in referencedExpansions do
+                    if scopedExpansionPositions.Contains callPosition then
+                        for expansion in expansions do
+                            if not (reported.Contains expansion) && reportedWithoutAny.Add expansion then
+                                results.Add(
+                                    expansion.variables,
+                                    expansion.eventTargets
+                                    |> List.filter (fun (_, _, scope) -> not (scope.Equals settings.anyScope))
+                                )
+                    else
+                        for expansion in expansions do
+                            if reported.Add expansion then
+                                results.Add(expansion.variables, expansion.eventTargets)
 
-        let expandedScriptedData = collectExpandedScriptedData () |> Seq.cache
+                for struct (_, expansions) in scopedExpansions do
+                    for expansion in expansions do
+                        if reported.Add expansion then
+                            results.Add(expansion.variables, expansion.eventTargets)
+
+                results
+
+        let expandedScriptedData = collectExpandedScriptedData ()
 
         let results =
             let seenVarMaps = HashSet<obj>(ReferenceEqualityComparer.Instance)
@@ -1462,6 +1479,8 @@ type RulesManager<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             |> Seq.choose (fun (vars, _) ->
                 if vars.IsEmpty || not (seenVarMaps.Add(box vars)) then None else Some vars)
             |> mergeDefinedVariablesMany results
+            // The same definition is reported by its own file and by every parameter set it is expanded with.
+            |> Map.map (fun _ values -> Array.distinct values)
 
         lookup.varDefInfo <- addEmbeddedVarDefData results
         logDiag $"Refresh step collectExpandedScriptedData: %0.3f{float subTimer.ElapsedMilliseconds / 1000.0}s"

@@ -620,21 +620,31 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
 
     let normaliseComparableFilePath = normaliseFilePath
 
-    let entityByFilePathWithFallback filepath =
-        match resourceManager.Api.GetEntityByFilePath filepath with
-        | Some entity -> Some entity
-        | None ->
-            let target = normaliseComparableFilePath filepath
+    /// Resolves entities for one request. The first path that is not stored verbatim builds
+    /// a normalized index, so a batch of unknown paths does not rescan every entity.
+    let entityByFilePathResolver () =
+        let normalisedEntities =
+            lazy
+                (let entities = Dictionary<string, struct (Entity * Lazy<'T>)>()
 
-            resourceManager.Api.AllEntities()
-            |> Seq.tryFind (fun struct (entity, _) ->
-                normaliseComparableFilePath entity.filepath = target)
+                 for struct (entity, data) in resourceManager.Api.AllEntities() do
+                     entities.TryAdd(normaliseComparableFilePath entity.filepath, struct (entity, data)) |> ignore
+
+                 entities)
+
+        fun filepath ->
+            match resourceManager.Api.GetEntityByFilePath filepath with
+            | Some entity -> Some entity
+            | None ->
+                match normalisedEntities.Value.TryGetValue(normaliseComparableFilePath filepath) with
+                | true, entity -> Some entity
+                | false, _ -> None
 
     let validateFile (shallow: bool) filepath =
         log $"validateFile %s{filepath}"
         let timer = System.Diagnostics.Stopwatch.StartNew()
         let res =
-            match entityByFilePathWithFallback filepath with
+            match entityByFilePathResolver () filepath with
             | None -> []
             | Some entity ->
                 match shallow with
@@ -659,7 +669,7 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             if shouldCancel () then
                 None
             else
-                match entityByFilePathWithFallback filepath with
+                match entityByFilePathResolver () filepath with
                 | None -> Some []
                 | Some entity ->
                     match validationManager.ValidateLocalCancellable([ entity ], shouldCancel) with
@@ -689,7 +699,7 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         let entities =
             filepaths
             |> List.distinctBy normaliseComparableFilePath
-            |> List.choose entityByFilePathWithFallback
+            |> List.choose (entityByFilePathResolver ())
 
         let shallowres, deepres = validationManager.Validate(false, entities)
         log $"Validate files Time: %i{timer.ElapsedMilliseconds} files=%i{entities.Length}"
@@ -701,7 +711,7 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
         let entities =
             filepaths
             |> List.distinctBy normaliseComparableFilePath
-            |> List.choose entityByFilePathWithFallback
+            |> List.choose (entityByFilePathResolver ())
 
         let result =
             if shouldCancel () then

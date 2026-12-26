@@ -42,6 +42,78 @@ module Test =
 
         fLeaf, fLeafValue, fComment, fNode, fValueClause, (ctx1, ctx2)
 
+/// Finds the leaf at a position in files that contain a nested `parameters` block. Position
+/// lookups run for many positions of the same file, so the nodes are kept in depth-first order
+/// with the line span of their subtree, and subtrees that cannot contain the line are skipped.
+type internal ParameterLeafIndex private (nodes: Node array, parents: int array, subtreeEnds: int array, firstLines: int array, lastLines: int array) =
+    static let known = System.Runtime.CompilerServices.ConditionalWeakTable<Node, ParameterLeafIndex>()
+
+    static let rec containsParameterBlock (node: Node) =
+        node.Nodes
+        |> Array.exists (fun child ->
+            String.Equals(child.Key, "parameters", StringComparison.OrdinalIgnoreCase)
+            || containsParameterBlock child)
+
+    static let build (root: Node) =
+        let nodes = ResizeArray<Node>()
+        let parents = ResizeArray<int>()
+        let subtreeEnds = ResizeArray<int>()
+        let firstLines = ResizeArray<int>()
+        let lastLines = ResizeArray<int>()
+
+        // An inlined script keeps the ranges of its own file, so a child may lie outside its
+        // parent's range. The spans are therefore taken from the leaves themselves.
+        let rec add parent (node: Node) =
+            let index = nodes.Count
+            nodes.Add node
+            parents.Add parent
+            subtreeEnds.Add 0
+            firstLines.Add Int32.MaxValue
+            lastLines.Add Int32.MinValue
+
+            for leaf in node.Leaves do
+                firstLines.[index] <- min firstLines.[index] (int leaf.Position.StartLine)
+                lastLines.[index] <- max lastLines.[index] (int leaf.Position.EndLine)
+
+            for child in node.Nodes do
+                let childIndex = add index child
+                firstLines.[index] <- min firstLines.[index] firstLines.[childIndex]
+                lastLines.[index] <- max lastLines.[index] lastLines.[childIndex]
+
+            subtreeEnds.[index] <- nodes.Count
+            index
+
+        if containsParameterBlock root then add -1 root |> ignore
+
+        ParameterLeafIndex(nodes.ToArray(), parents.ToArray(), subtreeEnds.ToArray(), firstLines.ToArray(), lastLines.ToArray())
+
+    static member For(root: Node) = known.GetValue(root, fun node -> build node)
+
+    /// The first leaf containing `pos` in depth-first order, with the nodes leading to it.
+    /// Always None for a file without a nested `parameters` block.
+    member _.TryFind(pos: pos) : (Node list * Leaf) option =
+        let line = int pos.Line
+        let mutable index = 0
+        let mutable found = None
+
+        while found.IsNone && index < nodes.Length do
+            if line < firstLines.[index] || line > lastLines.[index] then
+                index <- subtreeEnds.[index]
+            else
+                match nodes.[index].Leaves |> Array.tryFind (fun leaf -> rangeContainsPos leaf.Position pos) with
+                | Some leaf ->
+                    let mutable path = []
+                    let mutable ancestor = index
+
+                    while ancestor >= 0 do
+                        path <- nodes.[ancestor] :: path
+                        ancestor <- parents.[ancestor]
+
+                    found <- Some(path, leaf)
+                | None -> index <- index + 1
+
+        found
+
 [<Sealed>]
 type InfoService
     (
@@ -989,31 +1061,6 @@ type InfoService
                   scopes = defaultContext
                   warningOnly = false }
 
-        let tryFindLeafAtPos (pos: pos) (root: Node) =
-            let rec loop path (node: Node) =
-                let leaves = node.Leaves
-                let mutable foundLeaf: Leaf | null = null
-                let mutable i = 0
-                while isNull foundLeaf && i < leaves.Length do
-                    let leaf = leaves.[i]
-                    if rangeContainsPos leaf.Position pos then
-                        foundLeaf <- leaf
-                    i <- i + 1
-
-                if not (isNull foundLeaf) then
-                    Some(List.rev (node :: path), foundLeaf)
-                else
-                    let nodes = node.Nodes
-                    let nextPath = node :: path
-                    let mutable result = None
-                    let mutable j = 0
-                    while result.IsNone && j < nodes.Length do
-                        result <- loop nextPath nodes.[j]
-                        j <- j + 1
-                    result
-
-            loop [] root
-
         let tryFindParameterOwner (path: Node list) =
             path
             |> List.mapi (fun i node -> i, node)
@@ -1069,7 +1116,7 @@ type InfoService
             if aliasParamMarkers.Length = 0 then
                 None
             else
-                match tryFindLeafAtPos pos entity.entity with
+                match ParameterLeafIndex.For(entity.entity).TryFind pos with
                 | None -> None
                 | Some(path, leaf) ->
                     match tryFindParameterOwner path with

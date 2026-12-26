@@ -16,6 +16,16 @@ module LanguageFeatures =
     let private completionEntityCache = ConcurrentDictionary<string, struct (int * Entity)>()
     let private infoEntityCache = ConcurrentDictionary<string, struct (int * Entity)>()
 
+    /// Each entry holds the complete AST of a file, and browsing alone never clears them.
+    [<Literal>]
+    let internal EntityCacheMaxEntries = 32
+
+    let private cacheEntity (cache: ConcurrentDictionary<string, struct (int * Entity)>) filepath hash entity =
+        if cache.Count >= EntityCacheMaxEntries && not (cache.ContainsKey filepath) then
+            cache.Clear()
+
+        cache.[filepath] <- struct (hash, entity)
+
     let private typeReferenceIndexCache =
         ConcurrentDictionary<struct (int * int), Map<string * string, range list>>()
 
@@ -333,11 +343,11 @@ module LanguageFeatures =
             typeReferenceIndexCache.GetOrAdd(
                 cacheKey,
                 fun _ ->
-                    if typeReferenceIndexCache.Count > 4 then
-                        for key in typeReferenceIndexCache.Keys |> Seq.toArray do
-                            let struct (cachedManagerId, cachedVersion) = key
-                            if cachedManagerId = managerId && cachedVersion <> version then
-                                typeReferenceIndexCache.TryRemove(key) |> ignore
+                    // An index covers the whole workspace, and epochs only move forward.
+                    for key in typeReferenceIndexCache.Keys |> Seq.toArray do
+                        let struct (cachedManagerId, cachedVersion) = key
+                        if cachedManagerId = managerId && cachedVersion <> version then
+                            typeReferenceIndexCache.TryRemove(key) |> ignore
 
                     buildTypeReferenceIndex resourceManager infoService
             )
@@ -417,7 +427,7 @@ module LanguageFeatures =
         | _ ->
             match resourceManager.ManualProcessResource (makeEntityResourceInput fileManager filepath filetext) with
             | Some e ->
-                infoEntityCache.[filepath] <- struct (hash, e)
+                cacheEntity infoEntityCache filepath hash e
                 Some e
             | None -> None
 
@@ -641,7 +651,7 @@ module LanguageFeatures =
             | _ ->
                 match resourceManager.ManualProcessResource resource.Value with
                 | Some e ->
-                    completionEntityCache.[filepath] <- struct (contentHash, e)
+                    cacheEntity completionEntityCache filepath contentHash e
                     Some e
                 | None -> None
 
@@ -2043,6 +2053,70 @@ module LanguageFeatures =
 
                     resourceManager.Api.ValidatableEntities()
                     |> List.collect (fun struct (e, _) -> searchNode e.entity))
+
+    /// Answers the listed `findAllRefsByType` queries that miss the index with one walk over
+    /// the workspace instead of one walk per query. Results go to the same epoch-keyed cache.
+    let prepareRefsByType
+        (resourceManager: ResourceManager<_>)
+        (infoService: InfoService option)
+        (definitions: (string * string) list)
+        =
+        let index = getOrBuildTypeReferenceIndex resourceManager infoService
+        let managerId = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(resourceManager)
+        let version = ResourceManagerEager.currentResource ()
+
+        let missing =
+            definitions
+            |> List.map (fun (typename, typeValue) -> typename.Split('.').[0], trimReferenceValue typeValue)
+            |> List.distinct
+            |> List.filter (fun (typename, typeValue) ->
+                (index |> Map.tryFind (typename, typeValue) |> Option.forall List.isEmpty)
+                && not (typeReferenceFallbackCache.ContainsKey(struct (managerId, version, typename, typeValue))))
+
+        if missing.Length > 1 then
+            let found = Collections.Generic.Dictionary<string, ResizeArray<range>>(StringComparer.Ordinal)
+
+            for _, typeValue in missing do
+                found.TryAdd(typeValue, ResizeArray()) |> ignore
+
+            let add (text: string) position =
+                if not (isNull text) then
+                    match found.TryGetValue text with
+                    | true, positions -> positions.Add position
+                    | false, _ -> ()
+
+            // Visits candidates in the order of the single-query walk.
+            let rec search (node: Node) =
+                for leaf in node.Leaves do
+                    let key = leaf.Key
+                    let value = trimReferenceValue leaf.ValueText
+                    add key leaf.Position
+
+                    if not (isSameText key value) then
+                        add value leaf.Position
+
+                for leafValue in node.LeafValues do
+                    add (trimReferenceValue leafValue.ValueText) leafValue.Position
+
+                for child in node.Nodes do
+                    add child.Key child.Position
+
+                for child in node.Nodes do
+                    search child
+
+            for struct (entity, _) in resourceManager.Api.ValidatableEntities() do
+                search entity.entity
+
+            if ResourceManagerEager.currentResource () = version then
+                if typeReferenceFallbackCache.Count + missing.Length > TypeReferenceFallbackCacheMaxEntries then
+                    typeReferenceFallbackCache.Clear()
+
+                for typename, typeValue in missing do
+                    typeReferenceFallbackCache.TryAdd(
+                        struct (managerId, version, typename, typeValue),
+                        List.ofSeq found.[typeValue]
+                    )
+                    |> ignore
 
     let findAllRefsFromPos
         (fileManager: FileManager)

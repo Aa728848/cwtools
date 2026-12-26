@@ -793,6 +793,19 @@ test_holder = {
                 first
                 "a repeated lookup inside one epoch must return the memoised answer"
 
+            // Batched lookups share one workspace walk but must answer exactly like single ones,
+            // including order, index hits, node keys and values that occur nowhere.
+            let queries =
+                [ for id in [ "orphan_value"; "first_item"; "caller"; "note"; "value"; "1"; "missing"; "\"orphan_value\"" ] ->
+                      "test_item", id ]
+                @ [ "test_holder.subtype", "holder" ]
+            let lookUpAll () = queries |> List.map (fun (typeName, id) -> incremental.FindAllRefsByType typeName id)
+            LanguageFeatures.clearTypeReferenceIndexCache ()
+            let single = lookUpAll ()
+            LanguageFeatures.clearTypeReferenceIndexCache ()
+            (incremental :?> IBatchReferenceLookup).PrepareRefsByType queries
+            Expect.equal (lookUpAll ()) single "a prepared batch must not change any lookup result"
+
             // A caller-only edit moves the resource epoch. The memo is keyed on
             // that epoch, so it must NOT replay the pre-edit answer.
             writeState initialItems "first_item" editedCaller

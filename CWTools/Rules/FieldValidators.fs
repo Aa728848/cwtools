@@ -1799,6 +1799,28 @@ module internal FieldValidators =
     let checkFieldByKey (p: CheckFieldParams) (severity: Severity) (ctx: RuleContext) (field: NewField) keyIDs =
         checkLeftField p severity ctx field keyIDs
 
+    // Localisation checks resolve a type for every reference in a file, so index the
+    // definitions by name. As with a list search, the first definition of a name wins.
+    let private typeDefinitionsByName =
+        System.Runtime.CompilerServices.ConditionalWeakTable<TypeDefinition list, Dictionary<string, TypeDefinition>>()
+
+    let private tryFindTypeDefinition (typedefs: TypeDefinition list) (name: string) =
+        let byName =
+            typeDefinitionsByName.GetValue(
+                typedefs,
+                fun definitions ->
+                    let index = Dictionary<string, TypeDefinition>(StringComparer.OrdinalIgnoreCase)
+
+                    for definition in definitions do
+                        index.TryAdd(definition.name, definition) |> ignore
+
+                    index
+            )
+
+        match byName.TryGetValue name with
+        | true, definition -> Some definition
+        | false, _ -> None
+
     let typeLocalisationKeys
         (typedefs: TypeDefinition list)
         (invertedTypeMap: IDictionary<string, ResizeArray<string>>)
@@ -1817,7 +1839,7 @@ module internal FieldValidators =
                 |> Seq.toList
             | false, _ -> []
 
-        match typedefs |> List.tryFind (fun t -> t.name == typename) with
+        match tryFindTypeDefinition typedefs typename with
         | None -> [||]
         | Some typedef ->
             let keys = ResizeArray<string>()

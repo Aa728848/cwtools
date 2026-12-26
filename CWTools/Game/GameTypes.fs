@@ -300,6 +300,11 @@ type IIncrementalTypeIndex =
     abstract CommitTypeIndex: StagedTypeIndex -> bool
     abstract RemoveTypeIndex: string list -> bool
 
+/// Optional batching for `FindAllRefsByType`. Preparing a set of (type, id) queries first
+/// lets the following calls share one workspace walk; it never changes their results.
+type IBatchReferenceLookup =
+    abstract PrepareRefsByType: (string * string) list -> unit
+
 /// Optional semantic contribution fingerprint for a loaded entity. It covers
 /// cross-file definitions that are not represented by TypeDefInfo (for example
 /// value_set variables and saved event targets), allowing body-only edits to

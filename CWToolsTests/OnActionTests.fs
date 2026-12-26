@@ -664,6 +664,74 @@ let lazyRefreshTests =
                   Expect.equal stats.afterRecomputeCreated 0 "recompute must replace mixed old lazies without forcing replacements"
               finally
                   (concrete :> IDisposable).Dispose()
+                  if Directory.Exists root then Directory.Delete(root, true)
+
+          testWithCapturedLogs "mutually recursive scripted effects expand without enumerating every call path"
+          <| fun () ->
+              // Every effect calls all others, so the number of call paths grows as 9^12.
+              let count = 10
+              let effects =
+                  [ for i in 1..count ->
+                        let calls =
+                            [ for j in 1..count do if j <> i then $"loop_{j} = yes loop_{j} = {{ TARGET = t{j} }}" ]
+                            |> String.concat " "
+                        $"loop_{i} = {{ save_event_target_as = saved_{i}_$TARGET$ save_event_target_as = plain_{i} set_variable = {{ which = var_{i} value = 1 }} {calls} }}" ]
+                  |> String.concat "\n"
+              let root, concrete =
+                  createGame
+                      [ Path.Combine("events", "loop_events.txt"),
+                        "namespace = loops\ncountry_event = { id = loops.1 hide_window = yes is_triggered_only = yes immediate = { loop_1 = { TARGET = t1 } } }"
+                        Path.Combine("common", "scripted_effects", "loop_effects.txt"), effects ]
+              try
+                  let variables, targets = semanticFacts concrete
+                  let targetNames = targets |> Array.map fst |> Set.ofArray
+                  for i in 1..count do
+                      Expect.contains variables.["variable"] $"var_{i}" "every reachable effect contributes its variable"
+                      Expect.isTrue (targetNames.Contains $"plain_{i}") "every reachable effect contributes its event target"
+                      Expect.isTrue (targetNames.Contains $"saved_{i}_t{i}") "call parameters are substituted into nested effects"
+              finally
+                  (concrete :> IDisposable).Dispose()
+                  if Directory.Exists root then Directory.Delete(root, true)
+
+          testWithCapturedLogs "refreshes and scripted edits do not accumulate lookup entries"
+          <| fun () ->
+              let effectsPath = Path.Combine("common", "scripted_effects", "steady_effects.txt")
+              let triggersPath = Path.Combine("common", "scripted_triggers", "steady_triggers.txt")
+              let effectsText = "steady_effect = { set_variable = { which = steady_variable value = 1 } save_event_target_as = steady_target }"
+              let triggersText = "steady_trigger = { has_country_flag = steady_flag }"
+              let root, concrete = createGame [ effectsPath, effectsText; triggersPath, triggersText ]
+              let game = concrete :> IGame<STLComputedData>
+              let names (effects: Effect list) = effects |> List.map (fun e -> e.Name.GetString(), e.Type) |> List.sort
+              let edit relativePath text =
+                  let path = Path.Combine(root, relativePath)
+                  game.PrepareUpdateFileInteractive path (Some text) |> game.CommitUpdateFileInteractive |> ignore
+                  game.PrepareScriptedTypes([ path ], true) |> Option.iter (game.CommitScriptedTypes >> ignore)
+              let refresh () =
+                  game.PrepareRefreshCaches() |> Option.get |> game.CommitRefreshCaches |> fun committed -> Expect.isTrue committed "refresh must commit"
+              try
+                  refresh ()
+                  let afterFirstRefresh = names concrete.Lookup.allCoreLinks
+                  refresh ()
+                  refresh ()
+                  Expect.equal (names concrete.Lookup.allCoreLinks) afterFirstRefresh "a refresh must replace generated links"
+
+                  let editRound i =
+                      edit effectsPath (effectsText + $"\nadded_effect_{i} = {{ set_country_flag = x }}")
+                      edit triggersPath (triggersText + $"\nadded_trigger_{i} = {{ has_country_flag = x }}")
+                  editRound 1
+                  let afterFirstEdit = concrete.Lookup.allCoreLinks.Length
+                  for i in 2..5 do editRound i
+                  Expect.equal concrete.Lookup.allCoreLinks.Length afterFirstEdit "an edit must replace the previous scripted definitions"
+                  let effects = game.ScriptedEffects() |> List.map _.Name.GetString()
+                  Expect.contains effects "added_effect_5" "the current definition is available"
+                  Expect.isFalse (effects |> List.contains "added_effect_4") "a removed definition is not kept"
+
+                  edit effectsPath effectsText
+                  edit triggersPath triggersText
+                  refresh ()
+                  Expect.equal (names concrete.Lookup.effects) (afterFirstRefresh |> List.filter (fun (_, kind) -> kind = EffectType.Effect)) "reverting the edits restores the effects"
+              finally
+                  (concrete :> IDisposable).Dispose()
                   if Directory.Exists root then Directory.Delete(root, true) ]
 
 [<Tests>]

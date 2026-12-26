@@ -105,11 +105,24 @@ module STLGameFunctions =
                 )
         List.ofSeq links
 
+    /// The entries scripted definitions are inferred against: the current ones minus the
+    /// previous scripted results and embedded copies, which the caller adds again. Keeping
+    /// them would grow the lookup on every edit and let outdated scopes win over new ones.
+    let private withEmbeddedDefinitions (current: Effect list) (embedded: DocEffect list) =
+        let embeddedNames = HashSet<StringToken>(embedded |> Seq.map _.Name.normal)
+
+        let retained =
+            current
+            |> List.filter (function
+                | :? ScriptedEffect -> false
+                | :? ScopedEffect -> true
+                | effect -> not (embeddedNames.Contains effect.Name.normal))
+
+        retained @ (embedded |> List.map (fun e -> e :> Effect))
+
     let updateScriptedTriggers (game: GameObject) =
         let vanillaTriggers =
-            let se = game.Lookup.triggers
-            let vt = game.Settings.embedded.triggers |> List.map (fun e -> e :> Effect)
-            se @ vt
+            withEmbeddedDefinitions game.Lookup.triggers game.Settings.embedded.triggers
 
         let sts, ts = STLLookup.updateScriptedTriggers game.Resources vanillaTriggers
         game.Lookup.onlyScriptedTriggers <- sts
@@ -117,9 +130,7 @@ module STLGameFunctions =
 
     let updateScriptedEffects (game: GameObject) =
         let vanillaEffects =
-            let se = game.Lookup.effects
-            let ve = game.Settings.embedded.effects |> List.map (fun e -> e :> Effect)
-            se @ ve
+            withEmbeddedDefinitions game.Lookup.effects game.Settings.embedded.effects
 
         let ses, es =
             STLLookup.updateScriptedEffects game.Resources vanillaEffects game.Lookup.triggers
@@ -470,55 +481,52 @@ module STLGameFunctions =
             else
                 withoutCarrier
 
-    let private normalizeCarrierEffectWithTriple (triple: (Scope * Scope * Scope) option) (effect: Effect) =
-        match triple with
-        | None -> effect
-        | Some(planetScope, shipScope, carrierScope) ->
-            let scopes = normalizeCarrierScopeSet planetScope shipScope carrierScope effect.Scopes
-            if obj.ReferenceEquals(scopes, effect.Scopes) then
-                effect
-            else
-                match effect with
-                | :? ScopedEffect as scoped ->
-                    ScopedEffect(
-                        scoped.Name,
-                        scopes,
-                        scoped.Target,
-                        scoped.Type,
-                        scoped.Desc,
-                        scoped.Usage,
-                        scoped.IsScopeChange,
-                        scoped.IgnoreChildren,
-                        scoped.ScopeOnlyNotEffect,
-                        scoped.IsValueScope,
-                        scoped.IsWildCard,
-                        scoped.RefHint
-                    )
-                    :> Effect
-                | :? DocEffect as documented ->
-                    DocEffect(
-                        documented.Name,
-                        scopes,
-                        documented.Target,
-                        documented.Type,
-                        documented.Desc,
-                        documented.Usage,
-                        documented.RefHint
-                    )
-                    :> Effect
-                | :? ScriptedEffect as scripted ->
-                    ScriptedEffect(
-                        scripted.Name,
-                        scopes,
-                        scripted.Type,
-                        scripted.Comments,
-                        scripted.GlobalEventTargets,
-                        scripted.SavedEventTargets,
-                        scripted.UsedEventTargets,
-                        scripted.FiredOnActions
-                    )
-                    :> Effect
-                | basic -> Effect(basic.Name, scopes, basic.Type, basic.RefHint)
+    let private normalizeCarrierEffectWith (normalizeScopes: Scope list -> Scope list) (effect: Effect) =
+        let scopes = normalizeScopes effect.Scopes
+        if obj.ReferenceEquals(scopes, effect.Scopes) then
+            effect
+        else
+            match effect with
+            | :? ScopedEffect as scoped ->
+                ScopedEffect(
+                    scoped.Name,
+                    scopes,
+                    scoped.Target,
+                    scoped.Type,
+                    scoped.Desc,
+                    scoped.Usage,
+                    scoped.IsScopeChange,
+                    scoped.IgnoreChildren,
+                    scoped.ScopeOnlyNotEffect,
+                    scoped.IsValueScope,
+                    scoped.IsWildCard,
+                    scoped.RefHint
+                )
+                :> Effect
+            | :? DocEffect as documented ->
+                DocEffect(
+                    documented.Name,
+                    scopes,
+                    documented.Target,
+                    documented.Type,
+                    documented.Desc,
+                    documented.Usage,
+                    documented.RefHint
+                )
+                :> Effect
+            | :? ScriptedEffect as scripted ->
+                ScriptedEffect(
+                    scripted.Name,
+                    scopes,
+                    scripted.Type,
+                    scripted.Comments,
+                    scripted.GlobalEventTargets,
+                    scripted.SavedEventTargets,
+                    scripted.UsedEventTargets,
+                    scripted.FiredOnActions
+                )
+                :> Effect
+            | basic -> Effect(basic.Name, scopes, basic.Type, basic.RefHint)
 
     let private normalizeCarrierScopes (scopes: Scope list) =
         match getCarrierTriple () with
@@ -531,7 +539,20 @@ module STLGameFunctions =
         lookup.allCoreLinks <-
             match triple with
             | None -> links
-            | Some _ -> links |> List.map (normalizeCarrierEffectWithTriple triple)
+            | Some(planetScope, shipScope, carrierScope) ->
+                // Links generated from one data source share their scope list. Normalize each
+                // list once so the results stay shared instead of being copied per link.
+                let normalized = Dictionary<Scope list, Scope list>(HashIdentity.Reference)
+
+                let normalizeScopes scopes =
+                    match normalized.TryGetValue scopes with
+                    | true, known -> known
+                    | false, _ ->
+                        let result = normalizeCarrierScopeSet planetScope shipScope carrierScope scopes
+                        normalized.[scopes] <- result
+                        result
+
+                links |> List.map (normalizeCarrierEffectWith normalizeScopes)
 
     let addTriggerDocsScopes (lookup: Lookup) (rules: RootRule array) =
         let scriptedOptions (scripted: string) (effect: ScriptedEffect) =
@@ -656,14 +677,34 @@ module STLGameFunctions =
                   doc :> Effect ]
             | trigger, _ -> [ trigger ]
 
-        lookup.triggers |> List.collect triggerAugment
+        // Drop the `trigger:` entries generated by an earlier call; they are added again below.
+        let generatedNames =
+            lookup.triggers
+            |> Seq.choose (fun trigger ->
+                match trigger, triggers |> Map.tryFind (trigger.Name.GetString()) with
+                | :? DocEffect, Some options when options.comparison -> Some("trigger:" + trigger.Name.GetString())
+                | _ -> None)
+            |> HashSet
+
+        lookup.triggers
+        |> List.filter (fun trigger -> not (generatedNames.Contains(trigger.Name.GetString())))
+        |> List.collect triggerAugment
     //        lookup.triggers |> List.
 
     let loadConfigRulesHook (rules: RootRule array) (lookup: Lookup) embedded =
-        let triggersWithValueTriggers = addValueTriggersToTriggers rules lookup
+        let eventTargetLinks = updateEventTargetLinks embedded
+        let eventTargetLinkNames = HashSet<StringToken>(eventTargetLinks |> Seq.map _.Name.normal)
+
+        // Value links indexed from data stay: this hook also runs for incremental commits,
+        // which do not generate them again.
+        let triggersWithValueTriggers =
+            addValueTriggersToTriggers rules lookup
+            |> List.filter (fun trigger ->
+                not (trigger :? ScopedEffect && eventTargetLinkNames.Contains trigger.Name.normal))
+
         setCarrierAwareCoreLinks
             lookup
-            (triggersWithValueTriggers @ lookup.effects @ updateEventTargetLinks embedded) //@ addDataEventTargetLinks lookup embedded
+            (triggersWithValueTriggers @ lookup.effects @ eventTargetLinks) //@ addDataEventTargetLinks lookup embedded
         lookup.coreModifiers <- embedded.modifiers
         let rulesWithMod = rules.Concat(Hooks.addModifiersWithScopes lookup).ToArray()
         let rulesWithEmbeddedScopes = addTriggerDocsScopes lookup rulesWithMod
@@ -791,7 +832,7 @@ module STLGameFunctions =
 
         setCarrierAwareCoreLinks
             lookup
-            (lookup.triggers
+            (triggersWithoutGeneratedLinks lookup
              @ lookup.effects
              @ (updateEventTargetLinks embeddedSettings
                 @ addDataEventTargetLinks lookup embeddedSettings false))
@@ -803,7 +844,7 @@ module STLGameFunctions =
         =
         setCarrierAwareCoreLinks
             lookup
-            (lookup.triggers
+            (triggersWithoutGeneratedLinks lookup
              @ lookup.effects
              @ (updateEventTargetLinks embeddedSettings
                 @ addDataEventTargetLinks lookup embeddedSettings false
@@ -3081,6 +3122,10 @@ type STLGame(setupSettings: StellarisSettings) =
         member _.ValidateLocalisationFiles files = validateIncrementalLocalisationFiles game [||] files
         member _.RemoveLocalisationFile filepath =
             game.RemoveIncrementalLocalisationFile filepath
+
+    interface IBatchReferenceLookup with
+        member _.PrepareRefsByType definitions =
+            prepareRefsByType game.ResourceManager game.InfoService definitions
 
     interface ISemanticDeltaProvider with
         member _.SemanticSignatureForFile filepath =

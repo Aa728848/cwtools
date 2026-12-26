@@ -42,6 +42,12 @@ module Helpers =
 
         simpleEventTargetLinks
 
+    /// Triggers without the value links that every refresh generates again from the
+    /// embedded and indexed data. `lookup.triggers` also returns those links, so passing
+    /// it back unfiltered would stack one more generation on each refresh.
+    let triggersWithoutGeneratedLinks (lookup: Lookup) =
+        lookup.triggers |> List.filter (fun trigger -> not (trigger :? ScopedEffect))
+
     let addDataEventTargetLinks (lookup: Lookup) (embeddedSettings: EmbeddedSettings) (addWildCardLinks: bool) =
         // log (sprintf "csr %A" link)
         let types = lookup.typeDefInfo
@@ -82,7 +88,7 @@ module Helpers =
         let valuesFromVarDef (lookup: Lookup) name =
             lookup.varDefInfo
             |> Map.tryFind name
-            |> Option.map (Array.map (fun (value, _) -> value, None))
+            |> Option.map (Array.map (fun (value, _) -> value, None) >> Array.distinctBy fst)
             |> Option.defaultValue [||]
 
         let valuesFromTypeDef (lookup: Lookup) name =
@@ -116,7 +122,7 @@ module Helpers =
                 let valuename = RulesParser.getSettingFromString x "value"
 
                 match valuename |> Option.bind (fun x -> Map.tryFind x lookup.varDefInfo) with
-                | Some vs -> vs |> Array.map (fun x -> fst x, None)
+                | Some vs -> vs |> Array.map (fun x -> fst x, None) |> Array.distinctBy fst
                 | None ->
                     log (sprintf "Link %s refers to undefined value %A" link.name valuename)
                     [||]

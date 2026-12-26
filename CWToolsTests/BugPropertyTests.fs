@@ -1348,4 +1348,92 @@ let bugDerivedPropertyTests =
                     System.IO.File.Delete file
                 System.IO.Directory.Delete directory
         }
+
+        test "[INV-32] indexed parameter leaf lookup equals the full depth-first search" {
+            let r, randStr = makeRng 0x32
+
+            let parse text =
+                match CKParser.parseString text "index.txt" with
+                | Success(statements, _, _) -> STLProcess.simpleProcess.ProcessNode () "root" (mkZeroFile "index.txt") statements
+                | Failure(message, _, _) -> failtest message
+
+            let rec randomBlock depth =
+                [ for _ = 0 to r.Next(1, 5) do
+                      let key = if r.Next 4 = 0 then "PARAMETERS" else randStr lowerAlpha 1 4 |> sprintf "k%s"
+                      let separator = if r.Next 3 = 0 then " " else "\n"
+                      if depth > 0 && r.Next 2 = 0 then $"{key} = {{{separator}{randomBlock (depth - 1)}{separator}}}"
+                      else $"{key} = v{r.Next 9}" ]
+                |> String.concat (if r.Next 3 = 0 then " " else "\n")
+
+            // Reference: search every node, its own leaves before its children.
+            let rec search path (pos: pos) (node: Node) =
+                match node.Leaves |> Array.tryFind (fun leaf -> rangeContainsPos leaf.Position pos) with
+                | Some leaf -> Some(List.rev (node :: path), leaf)
+                | None -> node.Nodes |> Array.tryPick (search (node :: path) pos)
+
+            let rec hasParameters (node: Node) =
+                node.Nodes |> Array.exists (fun n -> n.Key.Equals("parameters", StringComparison.OrdinalIgnoreCase) || hasParameters n)
+
+            let same left right =
+                match left, right with
+                | None, None -> true
+                | Some(leftPath: Node list, leftLeaf: Leaf), Some(rightPath: Node list, rightLeaf: Leaf) ->
+                    obj.ReferenceEquals(leftLeaf, rightLeaf)
+                    && leftPath.Length = rightPath.Length
+                    && List.forall2 (fun (l: Node) (r: Node) -> obj.ReferenceEquals(l, r)) leftPath rightPath
+                | _ -> false
+
+            let mutable hits = 0
+
+            for _ = 1 to 150 do
+                let root = parse (randomBlock 3)
+
+                // Inlined scripts bring children whose lines have nothing to do with the parent.
+                if root.Nodes.Length > 0 && r.Next 2 = 0 then
+                    let host = root.Nodes.[r.Next root.Nodes.Length]
+                    let inlined = parse (String.replicate (r.Next 12) "\n" + randomBlock 2)
+                    host.AllArray <- Array.append host.AllArray inlined.AllArray
+
+                let index = ParameterLeafIndex.For root
+
+                for line = 0 to 24 do
+                    for column in [ 0; 3; 9; 20 ] do
+                        let pos = mkPos line column
+                        let expected = if hasParameters root then search [] pos root else None
+                        if expected.IsSome then hits <- hits + 1
+                        Expect.isTrue (same (index.TryFind pos) expected) $"line={line} column={column}"
+
+            Expect.isGreaterThan hits 500 "the generated files must exercise real lookups"
+        }
+
+        test "[INV-31] scripted-effect reachability equals the de-duplicated enumeration of every call path" {
+            let r, _ = makeRng 0x31
+
+            // Reference: walk every path, skipping only nodes already on the current path.
+            let enumeratePaths maxDepth (callees: int list array) root =
+                let rec walk depth visited node =
+                    if depth > maxDepth || Set.contains node visited then []
+                    else node :: (callees.[node] |> List.collect (walk (depth + 1) (Set.add node visited)))
+                walk 0 Set.empty root |> List.distinct
+
+            for _ = 1 to 400 do
+                let count = r.Next(1, 8)
+                let maxDepth = r.Next(0, 6)
+                let callees =
+                    Array.init count (fun _ -> List.init (r.Next(0, 4)) (fun _ -> r.Next count))
+
+                let actual =
+                    ScriptedEffectExpansion.collectReachable maxDepth string (fun node -> callees.[node]) 0
+                    |> List.ofArray
+
+                Expect.equal actual (enumeratePaths maxDepth callees 0) $"maxDepth={maxDepth} callees=%A{callees}"
+
+            // 40 mutually recursive nodes have more than 10^18 paths of length 12.
+            let mutable visits = 0
+            let all = [ 0..39 ]
+            let reached =
+                ScriptedEffectExpansion.collectReachable ScriptedEffectExpansion.MaxDepth string (fun _ -> visits <- visits + 1; all) 0
+            Expect.equal reached.Length 40 "every node is reached once"
+            Expect.isLessThanOrEqual visits (40 * (ScriptedEffectExpansion.MaxDepth + 1)) "work is bounded by nodes times depth"
+        }
     ]
