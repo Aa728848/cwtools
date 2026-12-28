@@ -1115,4 +1115,192 @@ let inlineScriptTypeOwnershipAndCw274Tests =
               | OK -> failtest "expected missing_var inside modulo expression to be reported"
               | Invalid(_, errs) ->
                   Expect.equal errs.Length 1 "only missing_var should be reported"
-                  Expect.stringContains errs.[0].message "@missing_var" "error should mention @missing_var" } ]
+                  Expect.stringContains errs.[0].message "@missing_var" "error should mention @missing_var" }
+
+          test "CW294 flags quotes that break evaluation or remain inside script_value pipes" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let bad =
+                  parseEntity
+                      "common/buildings/bad_quotes.txt"
+                      (String.concat "\n"
+                          [ "@bad_num = \"123\""
+                            "@good_str = \"hello world\""
+                            "b = {"
+                            "    base_buildtime = \"@[ 1 + 2 ]\""
+                            "    cost = { minerals = \"@base_cost\" }"
+                            "    mult = value:my_sv|ARG|\"2\"|"
+                            "    mult_escaped = \"value:my_sv|ARG|\\\"2\\\"|\""
+                            "    log = \"@[ 1 + 2 ]\""
+                            "    name = \"@literal_display\""
+                            "    good_val = @[ 1 + 2 ]"
+                            "    good_pipe = value:my_sv|ARG|2|"
+                            "    good_outer_pipe = \"value:my_sv|ARG|2|\""
+                            "}" ])
+
+              let badTpl =
+                  parseEntity
+                      "common/inline_scripts/bad_at.txt"
+                      "cost = { minerals = \"@$WSG_COST$\" }"
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateQuotedParameterBreaksEvaluation
+                      (makeSet [])
+                      (makeSet [ bad; badTpl ])
+
+              let errors =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              Expect.equal errors.Length 6 "expected 6 CW294 errors (quoted numeric @var, quoted @[], quoted @var ref, unquoted split pipe arg, escaped quoted pipe arg, quoted @$PARAM$)"
+              Expect.isTrue (errors |> List.forall (fun e -> e.code = "CW294" && e.severity = Severity.Error)) "all CW294 findings must be Error" }
+
+          test "CW295 hints only on non-text pure quoted macro parameters in template folders" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let tpl =
+                  parseEntity
+                      "common/inline_scripts/wsg_test.txt"
+                      (String.concat "\n"
+                          [ "b = {"
+                            "    prerequisites = { \"$WSG_PREREQ$\" }"
+                            "    icon = \"$WSG_ICON$\""
+                            "    title = \"$WSG_TITLE$\""
+                            "    desc = \"$WSG_DESC$\""
+                            "    name = \"$WSG_NAME$\""
+                            "    log = \"$WSG_MSG$\""
+                            "    unquoted = $WSG_OK$"
+                            "}" ])
+
+              let nonTemplate =
+                  parseEntity
+                      "events/non_tpl.txt"
+                      "country_event = { icon = \"$ethic_authoritarian$\" }"
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateRedundantQuotedParameter
+                      (makeSet [])
+                      (makeSet [ tpl; nonTemplate ])
+
+              let infos =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              Expect.equal infos.Length 2 "only non-text pure quoted params in template folders should emit CW295"
+              Expect.isTrue (infos |> List.forall (fun e -> e.code = "CW295" && e.severity = Severity.Information)) "CW295 must be Information severity" }
+
+          test "CW296 enforces Stellaris 4.6 PostInit depths (effect 5, trigger 10, value 10) and cycles" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let eff6 =
+                  parseEntity
+                      "common/scripted_effects/deep.txt"
+                      (String.concat "\n"
+                          [ "e1 = { e2 = yes }"
+                            "e2 = { e3 = yes }"
+                            "e3 = { e4 = yes }"
+                            "e4 = { e5 = yes }"
+                            "e5 = { e6 = yes }"
+                            "e6 = { }" ])
+
+              let effCycle =
+                  parseEntity
+                      "common/scripted_effects/cycle.txt"
+                      (String.concat "\n"
+                          [ "ca = { cb = yes }"
+                            "cb = { ca = yes }" ])
+
+              let trig10 =
+                  parseEntity
+                      "common/scripted_triggers/ok10.txt"
+                      (String.concat "\n"
+                          [ "t1 = { t2 = yes }"
+                            "t2 = { t3 = yes }"
+                            "t3 = { t4 = yes }"
+                            "t4 = { t5 = yes }"
+                            "t5 = { t6 = yes }"
+                            "t6 = { t7 = yes }"
+                            "t7 = { t8 = yes }"
+                            "t8 = { t9 = yes }"
+                            "t9 = { t10 = yes }"
+                            "t10 = { always = yes }" ])
+
+              let sv11 =
+                  parseEntity
+                      "common/script_values/deep11.txt"
+                      (String.concat "\n"
+                          [ "v1 = { base = 1 add = value:v2 }"
+                            "v2 = { base = 1 add = value:v3 }"
+                            "v3 = { base = 1 add = value:v4 }"
+                            "v4 = { base = 1 add = value:v5 }"
+                            "v5 = { base = 1 add = value:v6 }"
+                            "v6 = { base = 1 add = value:v7 }"
+                            "v7 = { base = 1 add = value:v8 }"
+                            "v8 = { base = 1 add = value:v9 }"
+                            "v9 = { base = 1 add = value:v10 }"
+                            "v10 = { base = 1 add = value:v11 }"
+                            "v11 = { base = 1 }" ])
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateScriptedRecursionDepth
+                      (makeSet [])
+                      (makeSet [ eff6; effCycle; trig10; sv11 ])
+
+              let errors =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              Expect.isTrue (errors |> List.forall (fun e -> e.code = "CW296" && e.severity = Severity.Error)) "all CW296 findings must be Error"
+              let msgs = errors |> List.map (fun e -> e.message)
+              Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("scripted_effect 'e1'") && m.Contains("depth 6"))) "e1 should exceed depth 5"
+              Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("recursive cycle"))) "cycle ca <-> cb should be reported"
+              Expect.isFalse (msgs |> List.exists (fun m -> m.Contains("scripted_trigger 't1'"))) "10-level trigger chain must stay within limit"
+              Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("script_value 'v1'") && m.Contains("depth 11"))) "v1 should exceed depth 10" } ]

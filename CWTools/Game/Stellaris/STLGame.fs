@@ -2677,14 +2677,17 @@ type STLGame(setupSettings: StellarisSettings) =
                   validateCrossScopeVariableInLoop, "crossscopevar"
                   validateDuplicateScopeChaining, "dupscopechain"
                   validateTopLevelInlineScriptUnsupported, "toplevelinlinescript"
-                  validateInlineScriptInsideStringList, "inlinescriptinlist" ]
+                  validateInlineScriptInsideStringList, "inlinescriptinlist"
+                  validateQuotedParameterBreaksEvaluation, "quotedparambreaks"
+                  validateRedundantQuotedParameter, "redundantquotedparam" ]
           globalValidators =
             [ validateVariables, "var"
               validateShipDesigns, "designs"
               validatePlanetKillers, "pk"
               valMegastructureGraphics, "megastructure"
               valPlanetClassGraphics, "pcg"
-              validateInlineScriptHighUsage, "inlinescriptusage" ]
+              validateInlineScriptHighUsage, "inlinescriptusage"
+              validateScriptedRecursionDepth, "scriptedrecursiondepth" ]
           dynamicValidators = [ validateVariables, "var" ]
           experimentalValidators = [ valSectionGraphics, "sections"; valComponentGraphics, "component" ]
           heavyExperimentalValidators = [ getEventChains, "event chains" ]

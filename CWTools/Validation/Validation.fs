@@ -624,6 +624,78 @@ type ErrorCodes =
                     field
                     field }
 
+    static member QuotedInlineArithmetic =
+        fun (value: string) ->
+            { ID = "CW294"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Quoted inline arithmetic expression '\"%s\"' is never evaluated (Stellaris 4.6 ParseAdvancedStatementWithVariables skips quoted tokens with isQuoted=1); remove the surrounding quotes"
+                    value }
+
+    static member QuotedScriptedVarRef =
+        fun (value: string) ->
+            { ID = "CW294"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Quoted scripted variable reference '\"%s\"' is treated as a literal string (Stellaris 4.6 ParseAdvancedStatementWithVariables skips quoted tokens with isQuoted=1); remove the surrounding quotes"
+                    value }
+
+    static member QuotedNumericScriptedVar =
+        fun (name: string) (value: string) ->
+            { ID = "CW294"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Scripted variable '%s' has a quoted numeric value '\"%s\"' (Stellaris 4.6 RegisterVariableInList stores it as string token 0xf instead of number 0xc, breaking @[ ... ] arithmetic); remove the surrounding quotes"
+                    name
+                    value }
+
+    static member QuotedScriptValuePipeArg =
+        fun (value: string) ->
+            { ID = "CW294"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Quoted parameter value '%s' inside script_value pipe syntax is not stripped by Stellaris 4.6 ReadTriggerModifierOrScriptValue (quotes remain literally in the expanded template); remove the inner quotes"
+                    value }
+
+    static member RedundantQuotedParameter =
+        fun (value: string) ->
+            { ID = "CW295"
+              Severity = Severity.Information
+              Message =
+                sprintf
+                    "Quotes around template parameter '\"%s\"' are unnecessary in this context (Stellaris 4.6 strips outer quotes from caller arguments and expands text directly; quotes can break @var/@[ ... ], numeric token 0xc checks, or multi-value arguments); keep quotes only for spaced text, empty values, or literal '@' strings"
+                    value }
+
+    static member ScriptedRecursionDepthExceeded =
+        fun (kind: string) (name: string) (depth: int) (limit: int) (engineFn: string) (chain: string) ->
+            { ID = "CW296"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "%s '%s' has nesting depth %d, exceeding the Stellaris 4.6 %s limit of %d (%s); flatten the call chain or move stateless reuse into inline_script"
+                    kind
+                    name
+                    depth
+                    engineFn
+                    limit
+                    chain }
+
+    static member ScriptedRecursionCycle =
+        fun (kind: string) (name: string) (engineFn: string) (chain: string) ->
+            { ID = "CW296"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "%s '%s' contains a recursive cycle (%s), which cannot finish %s initialization; break the cycle"
+                    kind
+                    name
+                    chain
+                    engineFn }
+
     static member LocInvalidChars =
         fun key ->
             { ID = "CW275"

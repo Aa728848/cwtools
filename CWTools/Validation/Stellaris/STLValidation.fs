@@ -1957,3 +1957,427 @@ module STLValidation =
             match errors with
             | [] -> OK
             | errors -> Invalid(Guid.NewGuid(), errors)
+
+    let private quotedAtVarRefRegex =
+        System.Text.RegularExpressions.Regex(@"^@(?:[A-Za-z_][A-Za-z0-9_]*|\$[A-Za-z0-9_]+\$)$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private scriptedVarDefKeyRegex =
+        System.Text.RegularExpressions.Regex(@"^@[A-Za-z][A-Za-z0-9_]*$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private numericLiteralRegex =
+        System.Text.RegularExpressions.Regex(@"^-?(?:\d+(?:\.\d+)?|\.\d+)$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private pureMacroParamRegex =
+        System.Text.RegularExpressions.Regex(@"^\$[A-Za-z_][A-Za-z0-9_]*(?:\|[^$]*)?\$$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private scriptValuePipeRegex =
+        System.Text.RegularExpressions.Regex(@"(?:^|[^A-Za-z0-9_])value:([A-Za-z_][A-Za-z0-9_]*)\|((?:[^|\r\n]*\|)+)", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private unquotedOpenPipeRegex =
+        System.Text.RegularExpressions.Regex(@"(?:^|[^A-Za-z0-9_])value:[A-Za-z_][A-Za-z0-9_]*\|((?:[^|\r\n]*\|)+)$", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    let private scriptValueCallRegex =
+        System.Text.RegularExpressions.Regex(@"(?:^|[^A-Za-z0-9_])value:([A-Za-z_][A-Za-z0-9_]*)", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+    /// Fields whose values are user-facing text, logs, or nullable display strings where
+    /// quotes may intentionally hold spaces, empty strings, or literal '@' characters.
+    let private textOrNullableParamKeys =
+        System.Collections.Generic.HashSet<string>(
+            [| "log"
+               "desc"
+               "title"
+               "text"
+               "custom_tooltip"
+               "name"
+               "localization"
+               "localisation"
+               "fail_text"
+               "success_text"
+               "response_text"
+               "variable_string"
+               "tooltip"
+               "description"
+               "set_name"
+               "message"
+               "event_name"
+               "desc_override"
+               "loc_key"
+               "localized_name"
+               "flavor"
+               "header"
+               "button_text"
+               "summary"
+               "custom_text"
+               "first_name"
+               "second_name"
+               "last_name"
+               "full_names"
+               "regnal_first_names"
+               "regnal_second_names"
+               "prefix"
+               "suffix"
+               "plural"
+               "adj"
+               "adjective"
+               "ship_name"
+               "fleet_name"
+               "planet_name"
+               "system_name"
+               "empire_name"
+               "ruler_title" |],
+            StringComparer.OrdinalIgnoreCase
+        )
+
+    let private atRefExcludedKeys =
+        System.Collections.Generic.HashSet<string>(
+            Seq.append textOrNullableParamKeys [ "key"; "custom_gui"; "picture" ],
+            StringComparer.OrdinalIgnoreCase
+        )
+
+    let private isQuotedParamTemplateFile (logicalPath: string) =
+        let normalized = logicalPath.Replace('\\', '/').TrimStart('/')
+        normalized.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+        && (normalized.StartsWith("common/inline_scripts/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("common/scripted_effects/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("common/scripted_triggers/", StringComparison.OrdinalIgnoreCase)
+            || normalized.StartsWith("common/script_values/", StringComparison.OrdinalIgnoreCase))
+
+    let private checkScriptValuePipeQuotedArgs (rawText: string) (pos: CWTools.Utilities.Position.range) (key: string) (acc: CWError list) =
+        if not (rawText.Contains("value:", StringComparison.OrdinalIgnoreCase) && rawText.Contains('|')) then
+            acc
+        else
+            let mutable current = acc
+            for m in scriptValuePipeRegex.Matches rawText do
+                let argsSegment = m.Groups.[2].Value
+                let parts = argsSegment.Split('|')
+                let pairCount = (parts.Length - 1) / 2
+                for i in 0 .. pairCount - 1 do
+                    let argVal = parts.[i * 2 + 1].Trim()
+                    if argVal.Length >= 2 && argVal.StartsWith("\"") && argVal.EndsWith("\"") then
+                        current <-
+                            invManual (ErrorCodes.QuotedScriptValuePipeArg argVal) pos key None
+                            :: current
+            current
+
+    let private isWaitingForPipeArgValue (rawText: string) =
+        if not (rawText.Contains("value:", StringComparison.OrdinalIgnoreCase) && rawText.EndsWith("|", StringComparison.Ordinal)) then
+            false
+        else
+            let m = unquotedOpenPipeRegex.Match rawText
+            if not m.Success then
+                false
+            else
+                let mutable pipeCount = 0
+                for ch in m.Groups.[1].Value do
+                    if ch = '|' then
+                        pipeCount <- pipeCount + 1
+                pipeCount % 2 = 1
+
+    /// CW294 — Stellaris 4.6 quote errors verified from decompilation:
+    /// 1) Quoted "@[...]" or "@var" (isQuoted=1 skipped by ParseAdvancedStatementWithVariables)
+    /// 2) Quoted numeric "@var = \"123\"" (stored as token 0xf instead of 0xc by RegisterVariableInList)
+    /// 3) Quoted inner values inside script_value pipe syntax value:fn|ARG|"val"| (unquoted splits token; outer-quoted keeps literal quotes in ReadTriggerModifierOrScriptValue)
+    let validateQuotedParameterBreaksEvaluation: STLStructureValidator =
+        let rec findNextNonComment (arr: Child array) (startIdx: int) =
+            let mutable i = startIdx
+            let mutable found = -1
+            while i < arr.Length && found = -1 do
+                match arr.[i] with
+                | CommentC _ -> i <- i + 1
+                | _ -> found <- i
+            found
+
+        let rec collectErrors (node: Node) (acc: CWError list) =
+            let mutable current = acc
+            let children = node.AllArray
+            for idx in 0 .. children.Length - 1 do
+                match children.[idx] with
+                | NodeC n ->
+                    current <- collectErrors n current
+                | LeafC l ->
+                    let rawVal = l.Value.ToRawString()
+                    let trimmed = rawVal.Trim()
+                    let isQuotedVal =
+                        match l.Value with
+                        | Value.QString _ -> true
+                        | _ -> false
+                    if isQuotedVal then
+                        if trimmed.StartsWith("@[", StringComparison.Ordinal)
+                           && trimmed.EndsWith("]", StringComparison.Ordinal)
+                           && not (l.Key.Equals("log", StringComparison.OrdinalIgnoreCase)) then
+                            current <-
+                                invManual (ErrorCodes.QuotedInlineArithmetic trimmed) l.Position l.Key None
+                                :: current
+                        elif scriptedVarDefKeyRegex.IsMatch l.Key && numericLiteralRegex.IsMatch trimmed then
+                            current <-
+                                invManual (ErrorCodes.QuotedNumericScriptedVar l.Key trimmed) l.Position l.Key None
+                                :: current
+                        elif quotedAtVarRefRegex.IsMatch trimmed && not (atRefExcludedKeys.Contains l.Key) then
+                            current <-
+                                invManual (ErrorCodes.QuotedScriptedVarRef trimmed) l.Position l.Key None
+                                :: current
+
+                    if not (textOrNullableParamKeys.Contains l.Key) then
+                        current <- checkScriptValuePipeQuotedArgs rawVal l.Position l.Key current
+                        if not isQuotedVal && isWaitingForPipeArgValue trimmed then
+                            let nextIdx = findNextNonComment children (idx + 1)
+                            if nextIdx <> -1 then
+                                match children.[nextIdx] with
+                                | LeafValueC nextLv ->
+                                    match nextLv.Value with
+                                    | Value.QString _ ->
+                                        let quotedArg = sprintf "\"%s\"" (nextLv.Value.ToRawString())
+                                        current <-
+                                            invManual (ErrorCodes.QuotedScriptValuePipeArg quotedArg) nextLv.Position l.Key None
+                                            :: current
+                                    | _ -> ()
+                                | _ -> ()
+                | LeafValueC lv ->
+                    let rawVal = lv.Value.ToRawString()
+                    let trimmed = rawVal.Trim()
+                    let isQuotedVal =
+                        match lv.Value with
+                        | Value.QString _ -> true
+                        | _ -> false
+                    if isQuotedVal then
+                        if trimmed.StartsWith("@[", StringComparison.Ordinal)
+                           && trimmed.EndsWith("]", StringComparison.Ordinal) then
+                            current <-
+                                invManual (ErrorCodes.QuotedInlineArithmetic trimmed) lv.Position trimmed None
+                                :: current
+                        elif quotedAtVarRefRegex.IsMatch trimmed then
+                            current <-
+                                invManual (ErrorCodes.QuotedScriptedVarRef trimmed) lv.Position trimmed None
+                                :: current
+
+                    current <- checkScriptValuePipeQuotedArgs rawVal lv.Position trimmed current
+                    if not isQuotedVal && isWaitingForPipeArgValue trimmed then
+                        let nextIdx = findNextNonComment children (idx + 1)
+                        if nextIdx <> -1 then
+                            match children.[nextIdx] with
+                            | LeafValueC nextLv ->
+                                match nextLv.Value with
+                                | Value.QString _ ->
+                                    let quotedArg = sprintf "\"%s\"" (nextLv.Value.ToRawString())
+                                    current <-
+                                        invManual (ErrorCodes.QuotedScriptValuePipeArg quotedArg) nextLv.Position trimmed None
+                                        :: current
+                                | _ -> ()
+                            | _ -> ()
+                | _ -> ()
+            current
+
+        fun _ es ->
+            let errors =
+                es.Raw
+                |> List.collect (fun struct (entity, _) ->
+                    let normalized = entity.logicalpath.Replace('\\', '/')
+                    if not (normalized.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) then
+                        []
+                    else
+                        match collectErrors entity.rawEntity [] with
+                        | [] -> []
+                        | list -> list |> List.rev)
+
+            match errors with
+            | [] -> OK
+            | errors -> Invalid(Guid.NewGuid(), errors)
+
+    /// CW295 — Informational hint for pure quoted macro parameters ("$PARAM$") inside
+    /// inline_script, scripted_effect, scripted_trigger, and script_value templates where
+    /// the surrounding field is not known to hold spaced/empty/literal text.
+    let validateRedundantQuotedParameter: STLStructureValidator =
+        let rec collectErrors (node: Node) (acc: CWError list) =
+            let mutable current = acc
+            for child in node.AllArray do
+                match child with
+                | NodeC n ->
+                    current <- collectErrors n current
+                | LeafC l ->
+                    match l.Value with
+                    | Value.QString _ when not (textOrNullableParamKeys.Contains l.Key) ->
+                        let trimmed = l.Value.ToRawString().Trim()
+                        if pureMacroParamRegex.IsMatch trimmed then
+                            current <-
+                                invManual (ErrorCodes.RedundantQuotedParameter trimmed) l.Position l.Key None
+                                :: current
+                    | _ -> ()
+                | LeafValueC lv ->
+                    match lv.Value with
+                    | Value.QString _ ->
+                        let trimmed = lv.Value.ToRawString().Trim()
+                        if pureMacroParamRegex.IsMatch trimmed then
+                            current <-
+                                invManual (ErrorCodes.RedundantQuotedParameter trimmed) lv.Position trimmed None
+                                :: current
+                    | _ -> ()
+                | _ -> ()
+            current
+
+        fun _ es ->
+            let errors =
+                es.Raw
+                |> List.collect (fun struct (entity, _) ->
+                    if not (isQuotedParamTemplateFile entity.logicalpath) then
+                        []
+                    else
+                        match collectErrors entity.rawEntity [] with
+                        | [] -> []
+                        | list -> list |> List.rev)
+
+            match errors with
+            | [] -> OK
+            | errors -> Invalid(Guid.NewGuid(), errors)
+
+    /// CW296 — Stellaris 4.6 PostInit recursion depth limits verified from decompilation:
+    ///   common/scripted_effects  : 5  (CEffectDatabase::PostInit, effect.cpp:0x49)
+    ///   common/scripted_triggers : 10 (CTriggerDatabase::PostInit, trigger.cpp:0x62)
+    ///   common/script_values     : 10 (CScriptableLookupValueDatabase::PostInit, scriptvalue.cpp:0xe6)
+    /// Note: inline_script expands at parse time (CreateInlineScriptReader) with no hardcoded
+    /// engine depth cap and does not consume PostInit depth.
+    let private effectTriggerSubBlockKeys =
+        System.Collections.Generic.HashSet<string>(
+            [| "limit"; "trigger"; "potential"; "allow"; "show_if"; "visible"; "enabled" |],
+            StringComparer.OrdinalIgnoreCase
+        )
+
+    let validateScriptedRecursionDepth: STLStructureValidator =
+        let checkCategory
+            (es: EntitySet<STLComputedData>)
+            (folderPrefix: string)
+            (kind: string)
+            (engineFn: string)
+            (limit: int)
+            (isScriptValue: bool)
+            (skipTriggerSubBlocks: bool)
+            : CWError list =
+
+            let defs =
+                System.Collections.Generic.Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase)
+
+            for struct (entity, _) in es.Raw do
+                let normalized = entity.logicalpath.Replace('\\', '/').TrimStart('/')
+                if normalized.StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase)
+                   && normalized.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) then
+                    for child in entity.entity.AllArray do
+                        match child with
+                        | NodeC n
+                            when not (n.Key.Equals("inline_script", StringComparison.OrdinalIgnoreCase))
+                                 && not (n.Key.StartsWith("@", StringComparison.Ordinal))
+                                 && not (n.Key.Contains("$")) ->
+                            defs.[n.Key] <- n
+                        | _ -> ()
+
+            if defs.Count = 0 then
+                []
+            else
+                let collectEdges (root: Node) =
+                    let edges = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    let rec walk (node: Node) =
+                        for child in node.AllArray do
+                            match child with
+                            | NodeC n ->
+                                if not (skipTriggerSubBlocks && effectTriggerSubBlockKeys.Contains n.Key) then
+                                    if not isScriptValue && defs.ContainsKey n.Key then
+                                        edges.Add n.Key |> ignore
+                                    walk n
+                            | LeafC l ->
+                                if isScriptValue then
+                                    let raw = l.Value.ToRawString()
+                                    if raw.Contains("value:", StringComparison.OrdinalIgnoreCase) then
+                                        for m in scriptValueCallRegex.Matches raw do
+                                            let target = m.Groups.[1].Value
+                                            if defs.ContainsKey target then
+                                                edges.Add target |> ignore
+                                else
+                                    if defs.ContainsKey l.Key then
+                                        edges.Add l.Key |> ignore
+                            | LeafValueC lv ->
+                                if isScriptValue then
+                                    let raw = lv.Value.ToRawString()
+                                    if raw.Contains("value:", StringComparison.OrdinalIgnoreCase) then
+                                        for m in scriptValueCallRegex.Matches raw do
+                                            let target = m.Groups.[1].Value
+                                            if defs.ContainsKey target then
+                                                edges.Add target |> ignore
+                                | _ -> ()
+                    walk root
+                    edges |> Seq.toList
+
+                let adjacency =
+                    System.Collections.Generic.Dictionary<string, string list>(StringComparer.OrdinalIgnoreCase)
+                for kv in defs do
+                    adjacency.[kv.Key] <- collectEdges kv.Value
+
+                let memo =
+                    System.Collections.Generic.Dictionary<string, int * string list>(StringComparer.OrdinalIgnoreCase)
+                let cycleReported =
+                    System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                let findings = ResizeArray<CWError>()
+
+                let rec dfs (name: string) (stack: string list) (visiting: System.Collections.Generic.HashSet<string>) : int * string list * bool =
+                    match memo.TryGetValue name with
+                    | true, (d, path) -> d, path, false
+                    | false, _ ->
+                        visiting.Add name |> ignore
+                        let mutable bestDepth = 1
+                        let mutable bestPath = [ name ]
+                        let mutable hadCycle = false
+                        let nextStack = name :: stack
+                        for target in adjacency.[name] do
+                            if visiting.Contains target then
+                                hadCycle <- true
+                                let cycleTail =
+                                    nextStack
+                                    |> List.takeWhile (fun s -> not (s.Equals(target, StringComparison.OrdinalIgnoreCase)))
+                                    |> fun rest -> (target :: rest) |> List.rev
+                                let cycleChain = String.Join(" -> ", target :: cycleTail)
+                                if cycleReported.Add target then
+                                    let node = defs.[target]
+                                    findings.Add(
+                                        invManual
+                                            (ErrorCodes.ScriptedRecursionCycle kind target engineFn cycleChain)
+                                            node.Position
+                                            target
+                                            None
+                                    )
+                            else
+                                let childDepth, childPath, childCycle = dfs target nextStack visiting
+                                if childCycle then hadCycle <- true
+                                if 1 + childDepth > bestDepth then
+                                    bestDepth <- 1 + childDepth
+                                    let capped =
+                                        if childPath.Length > limit + 1 then
+                                            childPath |> List.take (limit + 1)
+                                        else
+                                            childPath
+                                    bestPath <- name :: capped
+                        visiting.Remove name |> ignore
+                        if not hadCycle then
+                            memo.[name] <- (bestDepth, bestPath)
+                        bestDepth, bestPath, hadCycle
+
+                for kv in defs do
+                    let name = kv.Key
+                    let depth, path, hadCycle = dfs name [] (System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase))
+                    if not hadCycle && depth > limit then
+                        let chain = String.Join(" -> ", path)
+                        findings.Add(
+                            invManual
+                                (ErrorCodes.ScriptedRecursionDepthExceeded kind name depth limit engineFn chain)
+                                kv.Value.Position
+                                name
+                                None
+                        )
+
+                findings |> Seq.toList
+
+        fun _ es ->
+            let errors =
+                checkCategory es "common/scripted_effects/" "scripted_effect" "CEffectDatabase::PostInit" 5 false true
+                @ checkCategory es "common/scripted_triggers/" "scripted_trigger" "CTriggerDatabase::PostInit" 10 false false
+                @ checkCategory es "common/script_values/" "script_value" "CScriptableLookupValueDatabase::PostInit" 10 true false
+
+            match errors with
+            | [] -> OK
+            | errors -> Invalid(Guid.NewGuid(), errors)
