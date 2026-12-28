@@ -16,6 +16,15 @@ module CKParser =
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance)
         Encoding.GetEncoding(1252)
 
+    let private strictUtf8 = UTF8Encoding(false, true)
+
+    /// 优先按严格 UTF-8 读取（同时兼容带/不带 BOM），遇到非法 UTF-8 字节再回退 Windows-1252。
+    let private readScriptText (filepath: string) =
+        try
+            System.IO.File.ReadAllText(filepath, strictUtf8)
+        with :? DecoderFallbackException ->
+            System.IO.File.ReadAllText(filepath, encoding1252)
+
     let private idAsciiTable =
         let t = Array.zeroCreate<bool> 128
         for c = int 'a' to int 'z' do t.[c] <- true
@@ -653,7 +662,8 @@ module CKParser =
         runParserOnString SharedParsers.all () filename fileString
 
     let parseEventFile filepath =
-        runParserOnFile SharedParsers.alle () filepath encoding1252
+        let text = readScriptText filepath
+        runParserOnString SharedParsers.alle () filepath text
 
     let private applyParser (parser: Parser<'Result, 'UserState>) (stream: CharStream<'UserState>) =
         let reply = parser stream
@@ -670,14 +680,10 @@ module CKParser =
         | ValueNone -> parseStringFParsec fileString filename
 
     let parseFile (filepath: string) =
-        let text = System.IO.File.ReadAllText(filepath, encoding1252)
+        let text = readScriptText filepath
         match tryParseStringFast text filepath with
         | ValueSome(struct (stmts, endPos)) -> Success(stmts, (), endPos)
-        | ValueNone ->
-            use stream = new CharStream<unit>(filepath, encoding1252)
-            stream.UserState <- ()
-            stream.Name <- filepath
-            applyParser SharedParsers.all stream
+        | ValueNone -> parseStringFParsec text filepath
 
     let getSuccess result =
         match result with

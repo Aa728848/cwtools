@@ -110,7 +110,8 @@ type GameObject<'T, 'L when 'T :> ComputedData and 'L :> Lookup>
             game,
             encoding,
             excludeGlobPatterns,
-            settings.maxFileSize |> Option.defaultValue 2
+            settings.maxFileSize |> Option.defaultValue 2,
+            fallbackencoding
         )
     // let computeEU4Data (e : Entity) = EU4ComputedData()
     // let mutable infoService : InfoService<_> option = None

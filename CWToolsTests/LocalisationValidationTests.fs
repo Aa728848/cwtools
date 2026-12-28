@@ -1086,6 +1086,65 @@ let locFileValidationRegressionTests =
                   Expect.equal entries.[3].value None "Missing version should parse as None"
                   Expect.equal entries.[3].desc "\"No version\"" "Desc without version should stay quoted"
               | FParsec.CharParsers.ParserResult.Failure(err, _, _) ->
-                  failtestf "Multi-digit localisation version failed to parse: %s" err ]
+                  failtestf "Multi-digit localisation version failed to parse: %s" err
+
+          testCase "checkFileEncoding rejects BOM with invalid UTF-8 body and reports line 1"
+          <| fun () ->
+              let tempFile = Path.Combine(Path.GetTempPath(), $"bad_utf8_bom_{System.Guid.NewGuid():N}_l_english.yml")
+              let bytes = [| 0xEFuy; 0xBBuy; 0xBFuy; 0x6Cuy; 0x5Fuy; 0xFFuy; 0xFEuy |]
+              File.WriteAllBytes(tempFile, bytes)
+              try
+                  match CWTools.Validation.Stellaris.STLLocalisationString.checkFileEncoding tempFile with
+                  | CWTools.Validation.Invalid(_, errors) ->
+                      Expect.equal errors.[0].range.StartLine 1 "WrongEncoding should point to 1-based line 1"
+                  | CWTools.Validation.OK ->
+                      failtest "Expected invalid UTF-8 body after BOM to be rejected"
+              finally
+                  if File.Exists tempFile then File.Delete tempFile
+
+          testCase "checkLocFileName matches language suffix and accepts l_default header"
+          <| fun () ->
+              let suffixFile = Path.Combine(Path.GetTempPath(), $"my_l_english_patch_{System.Guid.NewGuid():N}_l_simp_chinese.yml")
+              let defaultFile = Path.Combine(Path.GetTempPath(), $"custom_{System.Guid.NewGuid():N}_l_english.yml")
+              File.WriteAllText(suffixFile, "l_simp_chinese: # comment\n TEST:0 \"测试\"\n", System.Text.UTF8Encoding(true))
+              File.WriteAllText(defaultFile, "l_default:\n TEST:0 \"default\"\n", System.Text.UTF8Encoding(true))
+              try
+                  Expect.equal (CWTools.Validation.Stellaris.STLLocalisationString.checkLocFileName suffixFile) CWTools.Validation.OK "Suffix l_simp_chinese must win over earlier substring l_english"
+                  Expect.equal (CWTools.Validation.Stellaris.STLLocalisationString.checkLocFileName defaultFile) CWTools.Validation.OK "l_default header must be accepted"
+              finally
+                  if File.Exists suffixFile then File.Delete suffixFile
+                  if File.Exists defaultFile then File.Delete defaultFile
+
+          testCase "CKParser.parseFile reads UTF-8 BOM script with Chinese comments"
+          <| fun () ->
+              let tempFile = Path.Combine(Path.GetTempPath(), $"utf8_bom_{System.Guid.NewGuid():N}.txt")
+              File.WriteAllText(tempFile, "# 中文注释\nfoo = 1\n", System.Text.UTF8Encoding(true))
+              try
+                  match CKParser.parseFile tempFile with
+                  | FParsec.CharParsers.ParserResult.Success(stmts, _, _) ->
+                      Expect.isNonEmpty stmts "UTF-8 BOM script should parse cleanly"
+                  | FParsec.CharParsers.ParserResult.Failure(err, _, _) ->
+                      failtestf "UTF-8 BOM script failed to parse: %s" err
+              finally
+                  if File.Exists tempFile then File.Delete tempFile
+
+          testCase "YAMLLocalisationService folder loader recurses, filters .yml, and lets replace/ win"
+          <| fun () ->
+              let root = Path.Combine(Path.GetTempPath(), $"loc_loader_{System.Guid.NewGuid():N}")
+              let nested = Path.Combine(root, "sub", "deep")
+              let replaceDir = Path.Combine(root, "replace")
+              Directory.CreateDirectory(nested) |> ignore
+              Directory.CreateDirectory(replaceDir) |> ignore
+              try
+                  File.WriteAllText(Path.Combine(root, "a_l_english.yml"), "l_english:\n K_TEST:0 \"root\"\n", System.Text.UTF8Encoding(true))
+                  File.WriteAllText(Path.Combine(nested, "b_l_english.yml"), "l_english:\n K_DEEP:0 \"deep\"\n", System.Text.UTF8Encoding(true))
+                  File.WriteAllText(Path.Combine(replaceDir, "c_l_english.yml"), "l_english:\n K_TEST:0 \"replaced\"\n", System.Text.UTF8Encoding(true))
+                  File.WriteAllText(Path.Combine(root, "notes.txt"), "not a yaml file", System.Text.UTF8Encoding(false))
+                  let api = (CWTools.Localisation.STL.STLLocalisationServiceFromFolder root).Api(Lang.STL STLLang.English)
+                  Expect.equal (api.GetDesc "K_TEST") "\"replaced\"" "replace/ must override root file"
+                  Expect.equal (api.GetDesc "K_DEEP") "\"deep\"" "Nested subdirectory .yml must be discovered"
+                  Expect.isFalse (api.Results.ContainsKey(Path.Combine(root, "notes.txt"))) "Non-.yml files must be ignored"
+              finally
+                  if Directory.Exists root then Directory.Delete(root, true) ]
 
 

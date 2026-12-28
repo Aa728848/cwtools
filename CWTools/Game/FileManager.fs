@@ -40,8 +40,25 @@ module Files =
             gameDirName: string,
             encoding: System.Text.Encoding,
             ignoreGlobList: string array,
-            maxFileSizeMB: int
+            maxFileSizeMB: int,
+            ?fallbackEncoding: System.Text.Encoding
         ) =
+        let strictPrimaryEncoding =
+            System.Text.Encoding.GetEncoding(
+                encoding.CodePage,
+                System.Text.EncoderFallback.ExceptionFallback,
+                System.Text.DecoderFallback.ExceptionFallback
+            )
+
+        // 与 Game.fs 增量读盘保持一致：优先严格按主编码读取，失败再回退备用编码（如 Windows-1252）
+        let readTextFile (filepath: string) =
+            match fallbackEncoding with
+            | None -> File.ReadAllText(filepath, encoding)
+            | Some fallback ->
+                try
+                    File.ReadAllText(filepath, strictPrimaryEncoding)
+                with :? System.Text.DecoderFallbackException ->
+                    File.ReadAllText(filepath, fallback)
         let rootDirectories, zippedDirectories =
             inputDirectories
             |> Array.choose (function
@@ -334,7 +351,7 @@ module Files =
                                 workspaceDir.normalisedPath.Length
                                 (scope, fn)
                                 (fun () -> (fn |> FileInfo).Length)
-                                (fun _ -> File.ReadAllText(fn, encoding))))
+                                (fun _ -> readTextFile fn)))
                         |> Array.ofSeq)
                     "Load files"
 

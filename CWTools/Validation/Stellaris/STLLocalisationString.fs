@@ -9,15 +9,26 @@ open CWTools.Utilities.Position
 
 module STLLocalisationString =
 
+    let private tryReadStrictUtf8AfterBom (fs: FileStream) =
+        let strictUtf8 = System.Text.UTF8Encoding(false, true)
+        try
+            use reader = new StreamReader(fs, strictUtf8, detectEncodingFromByteOrderMarks = false, bufferSize = 4096, leaveOpen = true)
+            let buffer = Array.zeroCreate<char> 4096
+            while reader.Read(buffer, 0, buffer.Length) > 0 do ()
+            true
+        with :? System.Text.DecoderFallbackException ->
+            false
+
     let checkFileEncoding (file: string) =
         use fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite) in
         let bits = Array.zeroCreate 3
-        fs.Read(bits, 0, 3) |> ignore
-        // UTF8 byte order mark is: 0xEF,0xBB,0xBF
-        if (bits.[0] = byte 0xEF && bits.[1] = byte 0xBB && bits.[2] = byte 0xBF) then
+        let read = fs.Read(bits, 0, 3)
+        // UTF-8 BOM 为 0xEF,0xBB,0xBF；且正文也必须是合法 UTF-8，否则报编码错误（1 基行号）
+        let hasBom = read = 3 && bits.[0] = byte 0xEF && bits.[1] = byte 0xBB && bits.[2] = byte 0xBF
+        if hasBom && tryReadStrictUtf8AfterBom fs then
             OK
         else
-            let pos = rangeN file 0
+            let pos = rangeN file 1
             Invalid(Guid.NewGuid(), [ invManual ErrorCodes.WrongEncoding pos "" None ])
 
     let checkLocFileName (file: string) =
@@ -37,42 +48,43 @@ module STLLocalisationString =
             if nonCommentLines.IsEmpty then
                 OK
             else
+                // 剥离行内注释与冒号，只取语言头键名本身
                 let fileHeader =
                     nonCommentLines
                     |> List.tryHead
-                    |> Option.map (fun h -> h.Trim().Replace(":", ""))
-                // log "lcfn %s %A" filename fileHeader
-                let keyToLanguage =
-                    function
-                    | (x: string) when x.IndexOf("l_english", StringComparison.OrdinalIgnoreCase) >= 0 ->
-                        Some STLLang.English
-                    | x when x.IndexOf("l_french", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.French
-                    | x when x.IndexOf("l_spanish", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Spanish
-                    | x when x.IndexOf("l_german", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.German
-                    | x when x.IndexOf("l_russian", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Russian
-                    | x when x.IndexOf("l_polish", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Polish
-                    | x when x.IndexOf("l_braz_por", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Braz_Por
-                    | x when x.IndexOf("l_simp_chinese", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Chinese
-                    | x when x.IndexOf("l_japanese", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Japanese
-                    | x when x.IndexOf("l_korean", StringComparison.OrdinalIgnoreCase) >= 0 -> Some STLLang.Korean
-                    | _ -> None
+                    |> Option.map (fun h ->
+                        let noComment =
+                            let hash = h.IndexOf('#')
+                            if hash >= 0 then h.Substring(0, hash) else h
+                        let colon = noComment.IndexOf(':')
+                        let key = if colon >= 0 then noComment.Substring(0, colon) else noComment
+                        key.Trim().TrimStart('\uFEFF'))
 
-                let keyAtEnd =
-                    function
-                    | (x: string) when x.EndsWith("l_english", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_french", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_spanish", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_german", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_russian", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_polish", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_braz_por", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_default", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_simp_chinese", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_japanese", StringComparison.OrdinalIgnoreCase) -> true
-                    | x when x.EndsWith("l_korean", StringComparison.OrdinalIgnoreCase) -> true
-                    | _ -> false
+                let langSuffixes =
+                    [ "l_simp_chinese", STLLang.Chinese
+                      "l_braz_por", STLLang.Braz_Por
+                      "l_english", STLLang.English
+                      "l_french", STLLang.French
+                      "l_spanish", STLLang.Spanish
+                      "l_german", STLLang.German
+                      "l_russian", STLLang.Russian
+                      "l_polish", STLLang.Polish
+                      "l_japanese", STLLang.Japanese
+                      "l_korean", STLLang.Korean
+                      "l_default", STLLang.Default ]
 
-                match keyToLanguage filename, Option.bind keyToLanguage fileHeader with
+                let headerToLanguage (header: string) =
+                    langSuffixes
+                    |> List.tryPick (fun (tag, lang) ->
+                        if header.Equals(tag, StringComparison.OrdinalIgnoreCase) then Some lang else None)
+
+                // 文件名必须按后缀匹配，防止 `my_l_english_patch_l_simp_chinese.yml` 先命中子串误报不匹配
+                let fileNameToLanguage (name: string) =
+                    langSuffixes
+                    |> List.tryPick (fun (tag, lang) ->
+                        if name.EndsWith(tag, StringComparison.OrdinalIgnoreCase) then Some lang else None)
+
+                match fileNameToLanguage filename, Option.bind headerToLanguage fileHeader with
                 | _, Some STLLang.Default -> OK
                 | _, None ->
                     Invalid(Guid.NewGuid(), [ invManual ErrorCodes.MissingLocFileLangHeader (rangeN file 1) "" None ])

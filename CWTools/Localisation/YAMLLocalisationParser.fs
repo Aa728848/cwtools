@@ -298,16 +298,15 @@ module YAMLLocalisationParser =
 
             match Directory.Exists(localisationSettings.folder) with
             | true ->
-                let files =
-                    Directory.EnumerateDirectories localisationSettings.folder
-                    |> List.ofSeq
-                    |> List.collect (Directory.EnumerateFiles >> List.ofSeq)
-
-                let rootFiles = Directory.EnumerateFiles localisationSettings.folder |> List.ofSeq
-
+                // 递归扫描全部子目录并仅读取 `.yml`；常规文件排在 `replace/` 之前，保证 replace 后写覆盖生效
                 let actualFiles =
-                    files @ rootFiles
-                    |> List.map (fun f -> f, File.ReadAllText(f, System.Text.Encoding.UTF8))
+                    Directory.EnumerateFiles(localisationSettings.folder, "*.yml", SearchOption.AllDirectories)
+                    |> Seq.sortBy (fun f ->
+                        let normalized = f.Replace('\\', '/').ToLowerInvariant()
+                        let isReplace = if normalized.Contains("/replace/") then 1 else 0
+                        isReplace, normalized)
+                    |> Seq.map (fun f -> f, File.ReadAllText(f, System.Text.Encoding.UTF8))
+                    |> List.ofSeq
 
                 YAMLLocalisationService(
                     actualFiles,
