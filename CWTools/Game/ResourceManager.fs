@@ -1110,6 +1110,44 @@ type ResourceManager<'T when 'T :> ComputedData>
                 None
             else
 
+            // Align inline_script argument resolution with Stellaris 4.6 ReadSimpleStatement:
+            // parameters are evaluated by the calling file's CReader (local @vars override globals)
+            // before text substitution into the isolated child CReader.
+            let localScriptedVarCache = Dictionary<string, Map<string, string>>(StringComparer.OrdinalIgnoreCase)
+            let normalizedEntityPath = e.filepath.Replace('\\', '/')
+            let normalizedEntityLogicalPath = e.logicalpath.Replace('\\', '/')
+
+            let getCallerLocalVarValues (callerFilePath: string) =
+                if String.IsNullOrWhiteSpace callerFilePath then
+                    Map.empty
+                else
+                    let key = callerFilePath.Replace('\\', '/')
+                    match localScriptedVarCache.TryGetValue key with
+                    | true, cached -> cached
+                    | false, _ ->
+                        let sourceNodeOpt =
+                            if String.Equals(key, normalizedEntityPath, StringComparison.OrdinalIgnoreCase)
+                               || String.Equals(key, normalizedEntityLogicalPath, StringComparison.OrdinalIgnoreCase) then
+                                Some e.rawEntity
+                            else
+                                let inlineIdx = key.IndexOf(inlinePath, StringComparison.OrdinalIgnoreCase)
+                                if inlineIdx >= 0 then
+                                    let rel = (normalizeInlineScriptPath (key.Substring(inlineIdx + inlinePathLength))).ToLowerInvariant()
+                                    inlineScriptsMap |> Map.tryFind rel
+                                else
+                                    None
+
+                        let localMap =
+                            match sourceNodeOpt with
+                            | Some src ->
+                                collectScriptedVariableValuesFromNode src
+                                |> Seq.distinctBy fst
+                                |> Map.ofSeq
+                            | None -> Map.empty
+
+                        localScriptedVarCache.[key] <- localMap
+                        localMap
+
             let allScriptRefs = ProcessCore.foldNode7 folder e.entity
             // allScriptRefs |> List.iter (function |LeafC l -> log $"a {l.ValueText} {l.Position}" |_ -> ())
             let nodeScriptRefs =
@@ -1289,6 +1327,7 @@ type ResourceManager<'T when 'T :> ComputedData>
                         then
                             let scriptName = (n.TagText "script")
 
+                            let callerLocalVars = getCallerLocalVarValues n.Position.FileName
                             let values =
                                 n.Leaves
                                 |> Seq.map (fun l ->
@@ -1297,9 +1336,19 @@ type ResourceManager<'T when 'T :> ComputedData>
                                         if rawValue.StartsWith("@", StringComparison.Ordinal)
                                            && not (rawValue.StartsWith("@[", StringComparison.Ordinal))
                                            && not (rawValue.StartsWith(@"@\[", StringComparison.Ordinal)) then
-                                            match scriptedVariableValues.Value |> Map.tryFind rawValue with
-                                            | Some numericValue -> numericValue
-                                            | None -> rawValue
+                                            match callerLocalVars |> Map.tryFind rawValue with
+                                            | Some localValue ->
+                                                if localValue.StartsWith("@[", StringComparison.Ordinal)
+                                                   || localValue.StartsWith(@"@\[", StringComparison.Ordinal) then
+                                                    let mergedVars =
+                                                        Map.fold (fun acc k v -> Map.add k v acc) scriptedVariableValues.Value callerLocalVars
+                                                    evaluateInlineArithmeticExpressions mergedVars localValue
+                                                else
+                                                    localValue
+                                            | None ->
+                                                match scriptedVariableValues.Value |> Map.tryFind rawValue with
+                                                | Some numericValue -> numericValue
+                                                | None -> rawValue
                                         else rawValue
                                     "$" + l.Key + "$", resolvedValue)
                                 // 只过滤空 key，允许空 value（空值会被替换为空字符串）

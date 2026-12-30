@@ -75,10 +75,21 @@ module STLValidation =
                             message = "Related source" } ] }
         | None -> error
 
-    let checkUsedVariables
+    let private nonGlobalInlineVariableError (variable: string) (definedIn: string) (leaf: Leaf) =
+        let error = inv (ErrorCodes.InlineScriptNonGlobalVariable variable definedIn) leaf
+
+        match leaf.Trivia |> Option.bind (_.originalSource) with
+        | Some source ->
+            { error with
+                relatedErrors =
+                    Some
+                        [ { location = source
+                            message = "Related source" } ] }
+        | None -> error
+
+    let private checkUsedVariablesWithIsolation
         (node: Node)
-        (variables: Set<string>)
-        (variableValues: Map<string, string>)
+        (resolveContext: Leaf -> Set<string> * Map<string, string> * (string -> string option))
         =
         let fNode =
             (fun (x: Node) children ->
@@ -96,6 +107,15 @@ module STLValidation =
                     |> List.map (
                         (fun f -> f, f.Value.ToString())
                         >> (fun (l, v) ->
+                            let variables, variableValues, tryFindNonGlobalSource = resolveContext l
+
+                            let emitMissing (varName: string) =
+                                match tryFindNonGlobalSource varName with
+                                | Some definedIn ->
+                                    Invalid(Guid.NewGuid(), [ nonGlobalInlineVariableError varName definedIn l ])
+                                | None ->
+                                    Invalid(Guid.NewGuid(), [ undefinedVariableError varName l ])
+
                             // Handle @[ or @\[ expression ] syntax
                             if isArithmeticExpr v && v.EndsWith(']') then
                                 // Extract expression content - skip @[ or @\[
@@ -121,8 +141,7 @@ module STLValidation =
                                             false
                                         else
                                             not (ScriptedVariableResolution.isKnownVariable variables variableValues varName))
-                                    |> Seq.map (fun varName ->
-                                        Invalid(Guid.NewGuid(), [ undefinedVariableError varName l ]))
+                                    |> Seq.map emitMissing
                                     |> Seq.fold (<&&>) OK
 
                                 errors <&&> children
@@ -133,12 +152,19 @@ module STLValidation =
                             elif ScriptedVariableResolution.isKnownVariable variables variableValues v then
                                 OK
                             else
-                                Invalid(Guid.NewGuid(), [ undefinedVariableError v l ]))
+                                emitMissing v)
                     )
                     |> List.fold (<&&>) children)
 
         let fCombine = (<&&>)
         node |> (foldNode2 fNode fCombine OK)
+
+    let checkUsedVariables
+        (node: Node)
+        (variables: Set<string>)
+        (variableValues: Map<string, string>)
+        =
+        checkUsedVariablesWithIsolation node (fun _ -> variables, variableValues, fun _ -> None)
 
     let private normalizeInlineScriptRef (scriptName: string) =
         let normalized =
@@ -181,20 +207,6 @@ module STLValidation =
         |> String.Concat
         |> fun pattern -> "^" + pattern + "$"
 
-    let private scriptRefMatches (targetScript: string) (scriptRef: string) =
-        let target = normalizeInlineScriptRef targetScript
-        let ref = normalizeInlineScriptRef scriptRef
-
-        target.Equals(ref, StringComparison.OrdinalIgnoreCase)
-        || target.EndsWith("/" + ref, StringComparison.OrdinalIgnoreCase)
-        || ref.EndsWith("/" + target, StringComparison.OrdinalIgnoreCase)
-        || (ref.Contains("$")
-            && System.Text.RegularExpressions.Regex.IsMatch(
-                target,
-                inlineScriptPatternToRegex ref,
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase
-            ))
-
     let private collectInlineScriptRefs (node: Node) =
         let isInlineScriptKey (key: string) =
             key.Equals("inline_script", StringComparison.OrdinalIgnoreCase)
@@ -223,14 +235,41 @@ module STLValidation =
 
         node |> foldNode7 fNode |> List.distinct
 
-    let private intersectVariableGroups (groups: string list list) =
-        match groups with
-        | [] -> []
-        | first :: rest ->
-            rest
-            |> List.fold (fun common vars -> common |> List.filter (fun v -> vars |> List.contains v)) first
-            |> List.distinct
+    let private isFromExpandedInlineScript (leaf: Leaf) =
+        leaf.Trivia |> Option.bind (_.originalSource) |> Option.isSome
 
+    let private isScriptedVariablesPath (filePath: string) =
+        filePath.Replace('\\', '/').Contains("common/scripted_variables/", StringComparison.OrdinalIgnoreCase)
+
+    let private collectExpandedInlineInfo (node: Node) =
+        let hasExpanded = ref false
+        let templateScripts = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        let hostPairs = ResizeArray<string * string>()
+        let expandedVarSources = System.Collections.Generic.Dictionary<string, string>(StringComparer.Ordinal)
+
+        let rec walk (x: Node) =
+            for leaf in x.Leaves do
+                let expanded = isFromExpandedInlineScript leaf
+                if expanded then
+                    hasExpanded.Value <- true
+                    match tryGetInlineScriptName leaf.Position.FileName with
+                    | Some scriptName -> templateScripts.Add(scriptName.ToLowerInvariant()) |> ignore
+                    | None -> ()
+                if leaf.Key.StartsWith('@') && not (isArithmeticExpr leaf.Key) then
+                    if expanded then
+                        if not (expandedVarSources.ContainsKey leaf.Key) then
+                            let src =
+                                match tryGetInlineScriptName leaf.Position.FileName with
+                                | Some scriptName -> "common/inline_scripts/" + scriptName + ".txt"
+                                | None -> leaf.Position.FileName.Replace('\\', '/')
+                            expandedVarSources.[leaf.Key] <- src
+                    else
+                        hostPairs.Add(leaf.Key, leaf.Value.ToRawString())
+            for child in x.Nodes do
+                walk child
+
+        walk node
+        hasExpanded.Value, templateScripts, List.ofSeq hostPairs, expandedVarSources
 
     let private arithmeticVariablePattern =
         System.Text.RegularExpressions.Regex(
@@ -295,14 +334,31 @@ module STLValidation =
 
             let nodes = es.All
 
-            let inlineScriptsToValidate =
+            // Scan expanded nodes once per non-inline file so files without inline_script
+            // expansions stay on the fast path, and collect every referenced inline template.
+            let nodeInfos =
                 nodes
-                |> List.choose (fun node -> tryGetInlineScriptName node.Position.FileName)
-                |> List.distinct
+                |> List.map (fun node ->
+                    match tryGetInlineScriptName node.Position.FileName with
+                    | Some scriptName ->
+                        node, Some(scriptName.ToLowerInvariant()), false, System.Collections.Generic.HashSet<string>(), [], System.Collections.Generic.Dictionary<string, string>()
+                    | None ->
+                        let hasExpanded, referencedTemplates, hostPairs, expandedVarSources = collectExpandedInlineInfo node
+                        node, None, hasExpanded, referencedTemplates, hostPairs, expandedVarSources)
 
-            let callerVariablesByScript =
+            let inlineScriptsToValidate =
+                let scripts = System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                for (_, selfScriptOpt, _, referencedTemplates, _, _) in nodeInfos do
+                    match selfScriptOpt with
+                    | Some s -> scripts.Add s |> ignore
+                    | None -> ()
+                    for s in referencedTemplates do
+                        scripts.Add s |> ignore
+                List.ofSeq scripts
+
+            let allEntitiesByKey, logicalPathByFile =
                 if List.isEmpty inlineScriptsToValidate then
-                    Map.empty
+                    [], Map.empty
                 else
                     let allEntities =
                         os.Raw @ es.Raw
@@ -310,6 +366,19 @@ module STLValidation =
                         |> Map.toList
                         |> List.map snd
 
+                    let logicalByFile =
+                        allEntities
+                        |> List.fold (fun acc e -> Map.add (e.filepath.Replace('\\', '/')) (e.logicalpath.Replace('\\', '/')) acc) Map.empty
+
+                    allEntities, logicalByFile
+
+            // Stellaris 4.6 CreateInlineScriptReader creates an isolated CReader whose local
+            // variable list starts empty; it never inherits parent or caller local @variables.
+            // Own template definitions stay visible only inside that same template file.
+            let inlineTemplateVarsByScript, callerNonGlobalVarSourcesByScript =
+                if List.isEmpty inlineScriptsToValidate then
+                    Map.empty, Map.empty
+                else
                     let exactCallers = System.Collections.Generic.Dictionary<string, ResizeArray<Entity>>(StringComparer.OrdinalIgnoreCase)
                     let suffixCallers = System.Collections.Generic.Dictionary<string, ResizeArray<Entity>>(StringComparer.OrdinalIgnoreCase)
                     let patternCallers = ResizeArray<Entity * System.Text.RegularExpressions.Regex>()
@@ -321,7 +390,33 @@ module STLValidation =
                         if bucket.Count = 0 || not (obj.ReferenceEquals(bucket.[bucket.Count - 1], e)) then
                             bucket.Add(e)
 
-                    for e in allEntities do
+                    let templateVars = System.Collections.Generic.Dictionary<string, Set<string> * Map<string, string>>(StringComparer.OrdinalIgnoreCase)
+                    let ownVarPairsCache = System.Collections.Generic.Dictionary<string, (string * string) list>(StringComparer.Ordinal)
+
+                    let getOwnVarPairs (caller: Entity) =
+                        let mutable pairs = Unchecked.defaultof<_>
+                        if not (ownVarPairsCache.TryGetValue(caller.filepath, &pairs)) then
+                            pairs <-
+                                if isScriptedVariablesPath caller.logicalpath then
+                                    []
+                                else
+                                    getDefinedVariableValues caller.rawEntity
+                            ownVarPairsCache.[caller.filepath] <- pairs
+                        pairs
+
+                    for e in allEntitiesByKey do
+                        match tryGetInlineScriptName e.logicalpath with
+                        | Some scriptName ->
+                            let pairs = getOwnVarPairs e
+                            let vars =
+                                pairs
+                                |> List.fold (fun acc (name, _) -> Set.add name acc) globalVars
+                            let values =
+                                (pairs, globalVarValues)
+                                ||> List.foldBack (fun (name, value) acc -> Map.add name value acc)
+                            templateVars.[scriptName.ToLowerInvariant()] <- (vars, values)
+                        | None -> ()
+
                         let refs = collectInlineScriptRefs e.rawEntity
                         for rawRef in refs do
                             let norm = normalizeInlineScriptRef rawRef
@@ -339,27 +434,17 @@ module STLValidation =
                                     addTo suffixCallers (norm.Substring(slash + 1)) e
                                     slash <- norm.IndexOf('/', slash + 1)
 
-                    let ownVarsCache = System.Collections.Generic.Dictionary<string, string list>(StringComparer.Ordinal)
-                    let getOwnVars (caller: Entity) =
-                        let mutable vars = Unchecked.defaultof<_>
-                        if not (ownVarsCache.TryGetValue(caller.filepath, &vars)) then
-                            vars <- getDefinedVariables caller.rawEntity
-                            ownVarsCache.[caller.filepath] <- vars
-                        vars
-
                     let findCallers (target: string) =
                         let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
                         let result = ResizeArray<Entity>()
                         let inline add (e: Entity) =
                             if seen.Add(e.filepath) then result.Add(e)
 
-                        // Exact match (`target == ref`) and `ref.EndsWith("/" + target)`.
                         let mutable bucket = Unchecked.defaultof<_>
                         if exactCallers.TryGetValue(target, &bucket) then
                             for i = 0 to bucket.Count - 1 do add bucket.[i]
                         if suffixCallers.TryGetValue(target, &bucket) then
                             for i = 0 to bucket.Count - 1 do add bucket.[i]
-                        // `target.EndsWith("/" + ref)` — only match against full refs.
                         let mutable slash = target.IndexOf('/')
                         while slash >= 0 && slash + 1 < target.Length do
                             let suffix = target.Substring(slash + 1)
@@ -372,70 +457,130 @@ module STLValidation =
                                 add e
                         result
 
-                    let groupsMemo = System.Collections.Generic.Dictionary<string, string list list>(StringComparer.OrdinalIgnoreCase)
+                    let sourcesMemo = System.Collections.Generic.Dictionary<string, Map<string, string>>(StringComparer.OrdinalIgnoreCase)
 
-                    let rec callerVariableGroups (targetScript: string) (visited: Set<string>) =
-                        let target = normalizeInlineScriptRef targetScript
+                    let rec collectCallerSources (targetScript: string) (visited: Set<string>) : Map<string, string> * bool =
+                        let target = (normalizeInlineScriptRef targetScript).ToLowerInvariant()
 
                         if visited.Contains target then
-                            []
-                        elif visited.IsEmpty && groupsMemo.ContainsKey target then
-                            groupsMemo.[target]
+                            Map.empty, true
+                        elif visited.IsEmpty && sourcesMemo.ContainsKey target then
+                            sourcesMemo.[target], false
                         else
                             let nextVisited = visited.Add target
                             let callers = findCallers target
-                            let acc = ResizeArray<string list>()
+                            let mutable merged = Map.empty<string, string>
+                            let mutable sawCycle = false
 
                             for i = 0 to callers.Count - 1 do
                                 let caller = callers.[i]
-                                let ownVariables = getOwnVars caller
+                                let callerPath = caller.logicalpath.Replace('\\', '/')
+                                for (name, _) in getOwnVarPairs caller do
+                                    if not (Map.containsKey name merged) then
+                                        merged <- Map.add name callerPath merged
 
                                 match tryGetInlineScriptName caller.logicalpath with
                                 | Some callerScript ->
-                                    match callerVariableGroups callerScript nextVisited with
-                                    | [] -> acc.Add(ownVariables)
-                                    | parentGroups ->
-                                        for parentVariables in parentGroups do
-                                            acc.Add((ownVariables @ parentVariables) |> List.distinct)
-                                | None -> acc.Add(ownVariables)
+                                    let parentSources, parentCycle = collectCallerSources callerScript nextVisited
+                                    if parentCycle then sawCycle <- true
+                                    for kv in parentSources do
+                                        if not (Map.containsKey kv.Key merged) then
+                                            merged <- Map.add kv.Key kv.Value merged
+                                | None -> ()
 
-                            let result = List.ofSeq acc
-                            if visited.IsEmpty then groupsMemo.[target] <- result
-                            result
+                            if visited.IsEmpty && not sawCycle then
+                                sourcesMemo.[target] <- merged
+                            merged, sawCycle
 
-                    inlineScriptsToValidate
-                    |> List.map (fun scriptName ->
-                        scriptName, callerVariableGroups scriptName Set.empty |> intersectVariableGroups)
-                    |> Map.ofList
+                    let templateVarsMap =
+                        templateVars
+                        |> Seq.map (fun kv -> kv.Key, kv.Value)
+                        |> Map.ofSeq
 
-            let callerVariablesFor (node: Node) =
-                match tryGetInlineScriptName node.Position.FileName with
-                | Some scriptName ->
-                    callerVariablesByScript
-                    |> Map.tryFind (normalizeInlineScriptRef scriptName)
-                    |> Option.defaultValue []
-                | None -> []
+                    let callerSourcesMap =
+                        inlineScriptsToValidate
+                        |> List.map (fun scriptName ->
+                            let key = scriptName.ToLowerInvariant()
+                            let sources, _ = collectCallerSources key Set.empty
+                            key, sources)
+                        |> Map.ofList
 
-            nodes
+                    templateVarsMap, callerSourcesMap
+
+            nodeInfos
             <&!!&>
-            (fun node ->
-                let definedPairs = getDefinedVariableValues node
-                let defined = definedPairs |> List.map fst
-                let callerVariables = callerVariablesFor node
+            (fun (node, selfScriptOpt, hasExpanded, _, hostPairsFromScan, expandedVarSources) ->
+                match selfScriptOpt with
+                | Some scriptKey ->
+                    let definedPairs = getDefinedVariableValues node
+                    let defined = definedPairs |> List.map fst
+                    let variables =
+                        defined
+                        |> List.fold (fun acc variable -> Set.add variable acc) globalVars
+                    let variableValues =
+                        (definedPairs, globalVarValues)
+                        ||> List.foldBack (fun (name, value) values -> Map.add name value values)
+                    let callerSources =
+                        callerNonGlobalVarSourcesByScript
+                        |> Map.tryFind scriptKey
+                        |> Option.defaultValue Map.empty
 
-                let variables =
-                    defined @ callerVariables
-                    |> List.fold (fun variables variable -> Set.add variable variables) globalVars
+                    checkUsedVariablesWithIsolation node (fun _ ->
+                        variables, variableValues, fun varName -> Map.tryFind varName callerSources)
+                    <&&> sameFileScriptedVariableArithmeticErrors node
+                | None when not hasExpanded ->
+                    let definedPairs = getDefinedVariableValues node
+                    let defined = definedPairs |> List.map fst
+                    let variables =
+                        defined
+                        |> List.fold (fun acc variable -> Set.add variable acc) globalVars
+                    let variableValues =
+                        (definedPairs, globalVarValues)
+                        ||> List.foldBack (fun (name, value) values -> Map.add name value values)
 
-                // The previous `definedPairs @ globals |> distinctBy fst` made the first local
-                // definition win over later duplicates and globals. foldBack preserves that
-                // precedence while structurally sharing the global map.
-                let variableValues =
-                    (definedPairs, globalVarValues)
-                    ||> List.foldBack (fun (name, value) values -> Map.add name value values)
+                    checkUsedVariables node variables variableValues
+                    <&&> sameFileScriptedVariableArithmeticErrors node
+                | None ->
+                    let hostDefinedNames =
+                        hostPairsFromScan
+                        |> List.fold (fun acc (name, _) -> Set.add name acc) Set.empty
+                    let hostVars =
+                        Set.union globalVars hostDefinedNames
+                    let hostVarValues =
+                        (hostPairsFromScan, globalVarValues)
+                        ||> List.foldBack (fun (name, value) values -> Map.add name value values)
+                    let normalizedNodePath = node.Position.FileName.Replace('\\', '/')
+                    let hostLogicalPath =
+                        logicalPathByFile
+                        |> Map.tryFind normalizedNodePath
+                        |> Option.defaultValue normalizedNodePath
 
-                checkUsedVariables node variables variableValues
-                <&&> sameFileScriptedVariableArithmeticErrors node)
+                    let resolveLeaf (leaf: Leaf) =
+                        if not (isFromExpandedInlineScript leaf) then
+                            hostVars, hostVarValues, fun varName ->
+                                match expandedVarSources.TryGetValue varName with
+                                | true, src -> Some src
+                                | false, _ -> None
+                        else
+                            let templateKeyOpt =
+                                tryGetInlineScriptName leaf.Position.FileName
+                                |> Option.map (fun s -> s.ToLowerInvariant())
+                            let tplVars, tplVarValues =
+                                match templateKeyOpt |> Option.bind (fun k -> Map.tryFind k inlineTemplateVarsByScript) with
+                                | Some pair -> pair
+                                | None -> globalVars, globalVarValues
+                            let callerSources =
+                                match templateKeyOpt |> Option.bind (fun k -> Map.tryFind k callerNonGlobalVarSourcesByScript) with
+                                | Some m -> m
+                                | None -> Map.empty
+                            tplVars, tplVarValues, fun varName ->
+                                if hostDefinedNames.Contains varName then
+                                    Some hostLogicalPath
+                                else
+                                    Map.tryFind varName callerSources
+
+                    checkUsedVariablesWithIsolation node resolveLeaf
+                    <&&> sameFileScriptedVariableArithmeticErrors node)
     //x |> List.fold (<&&>) OK
 
     /// Make sure an event either has a mean_time_to_happen or is stopped from checking all the time

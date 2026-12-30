@@ -1303,4 +1303,160 @@ let inlineScriptTypeOwnershipAndCw274Tests =
               Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("scripted_effect 'e1'") && m.Contains("depth 6"))) "e1 should exceed depth 5"
               Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("recursive cycle"))) "cycle ca <-> cb should be reported"
               Expect.isFalse (msgs |> List.exists (fun m -> m.Contains("scripted_trigger 't1'"))) "10-level trigger chain must stay within limit"
-              Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("script_value 'v1'") && m.Contains("depth 11"))) "v1 should exceed depth 10" } ]
+              Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("script_value 'v1'") && m.Contains("depth 11"))) "v1 should exceed depth 10" }
+
+          test "CW297 isolates inline_script local scripted variables from caller and parent files" {
+              let parseEntity logicalpath text =
+                  match CKParser.parseString text logicalpath with
+                  | Success(statements, _, _) ->
+                      let node = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile logicalpath) statements
+                      { filepath = logicalpath
+                        logicalpath = logicalpath
+                        rawEntity = node
+                        entity = node
+                        validate = true
+                        entityType = EntityType.Other
+                        overwrite = Overwrite.No }
+                  | Failure(error, _, _) -> failwith error
+
+              let makeSet items =
+                  let wrapped = items |> List.map (fun e -> struct (e, lazy Unchecked.defaultof<STLComputedData>))
+                  EntitySet<STLComputedData>(wrapped)
+
+              let globals =
+                  parseEntity
+                      "common/scripted_variables/00_globals.txt"
+                      "@global_cost = 100"
+
+              let parentTpl =
+                  parseEntity
+                      "common/inline_scripts/test_parent.txt"
+                      (String.concat "\n"
+                          [ "@parent_local = 42"
+                            "days = @parent_local"
+                            "inline_script = test_child" ])
+
+              let childTpl =
+                  parseEntity
+                      "common/inline_scripts/test_child.txt"
+                      (String.concat "\n"
+                          [ "count = @caller_local"
+                            "bonus = @[ parent_local * 2 ]"
+                            "ok_global = @global_cost"
+                            "missing = @totally_missing" ])
+
+              let hostRaw =
+                  parseEntity
+                      "common/megastructures/host.txt"
+                      (String.concat "\n"
+                          [ "@caller_local = 4"
+                            "@scale_time_Annihilator = 1000"
+                            "ms_test = {"
+                            "  host_ok = @caller_local"
+                            "  host_leak = @tpl_only_var"
+                            "  inline_script = test_child"
+                            "}" ])
+
+              let tplWithOwnVar =
+                  parseEntity
+                      "common/inline_scripts/test_own.txt"
+                      (String.concat "\n"
+                          [ "@tpl_only_var = 7"
+                            "own_ok = @tpl_only_var" ])
+
+              let hostExpandedNode = STLProcess.shipProcess.ProcessNode () "root" (mkZeroFile "common/megastructures/host.txt") []
+              let hostLocalDef =
+                  Leaf("@caller_local", Value.Int 4, mkZeroFile "common/megastructures/host.txt", Operator.Equals)
+              let hostLocalScaleDef =
+                  Leaf("@scale_time_Annihilator", Value.Int 1000, mkZeroFile "common/megastructures/host.txt", Operator.Equals)
+              let msNode = Node("ms_test", mkZeroFile "common/megastructures/host.txt")
+              let hostOkLeaf = Leaf("host_ok", Value.String(StringResource.stringManager.InternIdentifierToken "@caller_local"), mkZeroFile "common/megastructures/host.txt", Operator.Equals)
+              let hostLeakLeaf = Leaf("host_leak", Value.String(StringResource.stringManager.InternIdentifierToken "@tpl_only_var"), mkZeroFile "common/megastructures/host.txt", Operator.Equals)
+              let expandedDynamicLeaf = Leaf("build_time", Value.String(StringResource.stringManager.InternIdentifierToken "@scale_time_Annihilator"), mkZeroFile "common/inline_scripts/test_child.txt", Operator.Equals)
+              expandedDynamicLeaf.Trivia <- Some { originalSource = Some(mkZeroFile "common/megastructures/host.txt") }
+              let expandedOwnDefLeaf = Leaf("@tpl_only_var", Value.Int 7, mkZeroFile "common/inline_scripts/test_own.txt", Operator.Equals)
+              expandedOwnDefLeaf.Trivia <- Some { originalSource = Some(mkZeroFile "common/megastructures/host.txt") }
+              let expandedOwnUseLeaf = Leaf("own_ok", Value.String(StringResource.stringManager.InternIdentifierToken "@tpl_only_var"), mkZeroFile "common/inline_scripts/test_own.txt", Operator.Equals)
+              expandedOwnUseLeaf.Trivia <- Some { originalSource = Some(mkZeroFile "common/megastructures/host.txt") }
+              msNode.AllArray <- [| LeafC hostOkLeaf; LeafC hostLeakLeaf; LeafC expandedDynamicLeaf; LeafC expandedOwnDefLeaf; LeafC expandedOwnUseLeaf |]
+              hostExpandedNode.AllArray <- [| LeafC hostLocalDef; LeafC hostLocalScaleDef; NodeC msNode |]
+              let host = { hostRaw with entity = hostExpandedNode }
+
+              let result =
+                  CWTools.Validation.Stellaris.STLValidation.validateVariables
+                      (makeSet [])
+                      (makeSet [ globals; parentTpl; childTpl; tplWithOwnVar; host ])
+
+              let errors =
+                  match result with
+                  | OK -> []
+                  | Invalid(_, es) -> es
+
+              let cw297s = errors |> List.filter (fun e -> e.code = "CW297")
+              let cw101s = errors |> List.filter (fun e -> e.code = "CW101")
+
+              Expect.isTrue (cw297s |> List.forall (fun e -> e.severity = Severity.Error)) "all CW297 findings must be Error"
+              let msgs297 = cw297s |> List.map (fun e -> e.message)
+              Expect.isTrue (msgs297 |> List.exists (fun m -> m.Contains("@caller_local") && m.Contains("common/megastructures/host.txt"))) "child template referencing caller local var must emit CW297"
+              Expect.isTrue (msgs297 |> List.exists (fun m -> m.Contains("@parent_local") && m.Contains("common/inline_scripts/test_parent.txt"))) "child template referencing parent template local var inside @[] must emit CW297"
+              Expect.isTrue (msgs297 |> List.exists (fun m -> m.Contains("@scale_time_Annihilator") && m.Contains("common/megastructures/host.txt"))) "expanded dynamic @scale_time_$SHIP$ referencing host local var must emit CW297"
+              Expect.isTrue (msgs297 |> List.exists (fun m -> m.Contains("@tpl_only_var") && m.Contains("common/inline_scripts/test_own.txt"))) "host referencing template-local var must emit CW297"
+              Expect.isFalse (msgs297 |> List.exists (fun m -> m.Contains("@global_cost"))) "global scripted variable must remain allowed"
+              Expect.equal cw101s.Length 1 "only truly undefined @totally_missing should emit CW101"
+              Expect.stringContains cw101s.Head.message "@totally_missing" "CW101 must identify @totally_missing" }
+
+          test "inline_script expansion resolves caller-local @var arguments without CW297 while flagging direct references" {
+              let folder = Path.Combine(Path.GetTempPath(), "cwtools_inline_local_var_" + Guid.NewGuid().ToString("N"))
+              try
+                  let megaDir = Path.Combine(folder, "common", "megastructures")
+                  let inlineDir = Path.Combine(folder, "common", "inline_scripts")
+                  let varDir = Path.Combine(folder, "common", "scripted_variables")
+                  Directory.CreateDirectory megaDir |> ignore
+                  Directory.CreateDirectory inlineDir |> ignore
+                  Directory.CreateDirectory varDir |> ignore
+
+                  File.WriteAllText(
+                      Path.Combine(varDir, "00_vars.txt"),
+                      "@global_time = 500\n",
+                      Encoding.UTF8)
+
+                  File.WriteAllText(
+                      Path.Combine(inlineDir, "ship_tpl.txt"),
+                      (String.concat "\n"
+                          [ "cost = $COST$"
+                            "bonus = $BONUS$"
+                            "global_time = @global_time"
+                            "bad_direct = @scale_time_$SHIP$" ]),
+                      Encoding.UTF8)
+
+                  File.WriteAllText(
+                      Path.Combine(megaDir, "shipyard.txt"),
+                      (String.concat "\n"
+                          [ "@local_cost = 250"
+                            "@local_base = 10"
+                            "@local_bonus = @[ local_base * 3 ]"
+                            "@scale_time_Annihilator = 1000"
+                            "test_mega = {"
+                            "  inline_script = {"
+                            "    script = ship_tpl"
+                            "    COST = @local_cost"
+                            "    BONUS = @local_bonus"
+                            "    SHIP = Annihilator"
+                            "  }"
+                            "}" ]),
+                      Encoding.UTF8)
+
+                  let game =
+                      STLGame(crossGameSettings<STLLookup> folder [] [| Lang.STL STLLang.English |]) :> IGame
+                  let errors = game.ValidationErrors()
+                  let cw297s = errors |> List.filter (fun e -> e.code = "CW297")
+                  let msgs = cw297s |> List.map (fun e -> e.message)
+                  Expect.isTrue (msgs |> List.exists (fun m -> m.Contains("@scale_time_Annihilator"))) "direct dynamic @scale_time_$SHIP$ referencing host local var must emit CW297"
+                  Expect.isFalse (msgs |> List.exists (fun m -> m.Contains("@local_cost"))) "caller-local @var passed as parameter must resolve before substitution"
+                  Expect.isFalse (msgs |> List.exists (fun m -> m.Contains("@local_bonus"))) "caller-local @[...] var passed as parameter must evaluate before substitution"
+                  Expect.isFalse (msgs |> List.exists (fun m -> m.Contains("@global_time"))) "global scripted variable must remain valid"
+              finally
+                  try
+                      if Directory.Exists folder then
+                          Directory.Delete(folder, true)
+                  with _ -> () } ]

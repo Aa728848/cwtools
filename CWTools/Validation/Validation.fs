@@ -696,6 +696,17 @@ type ErrorCodes =
                     chain
                     engineFn }
 
+    static member InlineScriptNonGlobalVariable =
+        fun (variable: string) (definedIn: string) ->
+            { ID = "CW297"
+              Severity = Severity.Error
+              Message =
+                sprintf
+                    "Inline script references non-global scripted variable '%s' defined in '%s' (Stellaris 4.6 CreateInlineScriptReader creates an isolated CReader that does not inherit parent or caller local @variables); move '%s' to common/scripted_variables/ or pass it via an inline_script parameter"
+                    variable
+                    definedIn
+                    variable }
+
     static member LocInvalidChars =
         fun key ->
             { ID = "CW275"
