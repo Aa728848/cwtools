@@ -332,7 +332,18 @@ module PdxShaderFeatures =
                   data = None
                   relatedErrors = None })
 
-        syntaxErrors @ preprocessorErrors @ hlslErrors
+        let semanticErrors =
+            PdxShaderSemantics.validate parsed.syntax
+            |> List.map (fun diagnostic ->
+                { code = diagnostic.code
+                  severity = Severity.Warning
+                  range = rangeFromOffset snapshot.displayPath snapshot.text diagnostic.span.startOffset (max 1 diagnostic.span.Length)
+                  keyLength = max 1 diagnostic.span.Length
+                  message = diagnostic.message
+                  data = None
+                  relatedErrors = None })
+
+        syntaxErrors @ preprocessorErrors @ hlslErrors @ semanticErrors
 
     /// V2 validation: symbols come only from the current document's compile unit
     /// (current document plus transitive Includes, effective origin per logical path).
@@ -588,31 +599,20 @@ module PdxShaderFeatures =
           )
           CompletionResponse.CreateSnippet(
               "BlendState",
-              "BlendState ${1:BlendState}\n{\n\tBlendEnable = ${2:yes}\n\t$0\n}",
+              "BlendState ${1:BlendState}\n{\n\t$0\n}",
               Some "Define a blend state"
           )
           CompletionResponse.CreateSnippet(
               "DepthStencilState",
-              "DepthStencilState ${1:DepthStencilState}\n{\n\tDepthEnable = ${2:yes}\n\t$0\n}",
+              "DepthStencilState ${1:DepthStencilState}\n{\n\t$0\n}",
               Some "Define a depth stencil state"
           )
           CompletionResponse.CreateSnippet(
               "RasterizerState",
-              "RasterizerState ${1:RasterizerState}\n{\n\tCullMode = \"${2:none}\"\n\t$0\n}",
+              "RasterizerState ${1:RasterizerState}\n{\n\t$0\n}",
               Some "Define a rasterizer state"
           )
           CompletionResponse.CreateSnippet("Code", "Code\n[[\n\t$0\n]]", Some "Shared HLSL block") ]
-
-    let private samplerProperties =
-        [ "Index"
-          "MagFilter"
-          "MinFilter"
-          "MipFilter"
-          "AddressU"
-          "AddressV"
-          "Type"
-          "MaxAnisotropy"
-          "MipMapLodBias" ]
 
     let private effectProperties =
         [ "VertexShader"
@@ -621,30 +621,6 @@ module PdxShaderFeatures =
           "DepthStencilState"
           "RasterizerState"
           "Defines" ]
-
-    let private blendProperties =
-        [ "BlendEnable"
-          "AlphaTest"
-          "SourceBlend"
-          "DestBlend"
-          "SourceAlpha"
-          "DestAlpha"
-          "BlendOp"
-          "BlendOpAlpha"
-          "WriteMask" ]
-
-    let private depthStencilProperties =
-        [ "DepthEnable"
-          "DepthWriteEnable"
-          "DepthWriteMask"
-          "DepthFunction"
-          "StencilEnable"
-          "FrontStencilFunc"
-          "FrontStencilPassOp"
-          "FrontStencilFailOp"
-          "FrontStencilDepthFailOp" ]
-
-    let private rasterizerProperties = [ "CullMode"; "FillMode"; "FrontCCW" ]
 
     let private shaderFieldTypes =
         [ "bool"
@@ -917,44 +893,6 @@ module PdxShaderFeatures =
           // Generic UV
           CompletionResponse.CreateSnippet("vUV", "vUV", Some "float2: Generic UV texture coordinate variable") ]
 
-    let private propertyValues =
-        Map.ofList
-            [ "MagFilter", [ "Linear"; "Point"; "Anisotropic" ]
-              "MinFilter", [ "Linear"; "Point"; "Anisotropic" ]
-              "MipFilter", [ "Linear"; "Point"; "None" ]
-              "AddressU", [ "Wrap"; "Clamp"; "Mirror"; "Border" ]
-              "AddressV", [ "Wrap"; "Clamp"; "Mirror"; "Border" ]
-              "Type", [ "Cube"; "2D"; "3D" ]
-              "MaxAnisotropy", [ "1"; "2"; "4"; "8"; "16" ]
-              "MipMapLodBias", [ "-1"; "0"; "1" ]
-              "BlendEnable", [ "yes"; "no" ]
-              "AlphaTest", [ "yes"; "no" ]
-              "SourceBlend",
-              [ "SRC_ALPHA"; "INV_SRC_ALPHA"; "ONE"; "ZERO"; "SRC_COLOR"; "INV_SRC_COLOR"; "DEST_ALPHA"; "INV_DEST_ALPHA"; "DEST_COLOR"; "INV_DEST_COLOR"
-                "\"SRC_ALPHA\""; "\"INV_SRC_ALPHA\""; "\"ONE\""; "\"ZERO\""; "\"SRC_COLOR\""; "\"INV_SRC_COLOR\""; "\"DEST_ALPHA\""; "\"INV_DEST_ALPHA\""; "\"DEST_COLOR\""; "\"INV_DEST_COLOR\"" ]
-              "DestBlend",
-              [ "SRC_ALPHA"; "INV_SRC_ALPHA"; "ONE"; "ZERO"; "SRC_COLOR"; "INV_SRC_COLOR"; "DEST_ALPHA"; "INV_DEST_ALPHA"; "DEST_COLOR"; "INV_DEST_COLOR"
-                "\"SRC_ALPHA\""; "\"INV_SRC_ALPHA\""; "\"ONE\""; "\"ZERO\""; "\"SRC_COLOR\""; "\"INV_SRC_COLOR\""; "\"DEST_ALPHA\""; "\"INV_DEST_ALPHA\""; "\"DEST_COLOR\""; "\"INV_DEST_COLOR\"" ]
-              "SourceAlpha", [ "SRC_ALPHA"; "INV_SRC_ALPHA"; "ONE"; "ZERO"; "\"SRC_ALPHA\""; "\"INV_SRC_ALPHA\""; "\"ONE\""; "\"ZERO\"" ]
-              "DestAlpha", [ "SRC_ALPHA"; "INV_SRC_ALPHA"; "ONE"; "ZERO"; "\"SRC_ALPHA\""; "\"INV_SRC_ALPHA\""; "\"ONE\""; "\"ZERO\"" ]
-              "BlendOp", [ "ADD"; "SUBTRACT"; "REV_SUBTRACT"; "MIN"; "MAX" ]
-              "BlendOpAlpha", [ "ADD"; "SUBTRACT"; "REV_SUBTRACT"; "MIN"; "MAX" ]
-              "WriteMask", [ "RED"; "GREEN"; "BLUE"; "ALPHA"; "RED|GREEN|BLUE"; "RED|GREEN|BLUE|ALPHA"; "\"RED|GREEN|BLUE\""; "\"RED|GREEN|BLUE|ALPHA\""; "0x0F"; "0x0E"; "0x0C"; "0x08"; "0x00"; "\"0x0F\""; "\"0x0E\""; "\"0x0C\""; "\"0x08\""; "\"0x00\"" ]
-              "CullMode", [ "none"; "cw"; "ccw"; "CULL_NONE"; "CULL_BACK"; "CULL_FRONT"; "\"CULL_NONE\""; "\"CULL_BACK\""; "\"CULL_FRONT\"" ]
-              "FillMode", [ "solid"; "wireframe"; "FILL_SOLID"; "FILL_WIREFRAME"; "\"FILL_SOLID\""; "\"FILL_WIREFRAME\"" ]
-              "FrontCCW", [ "yes"; "no" ]
-              "DepthEnable", [ "yes"; "no" ]
-              "DepthWriteEnable", [ "yes"; "no" ]
-              "DepthWriteMask", [ "DEPTH_WRITE_ALL"; "DEPTH_WRITE_ZERO"; "\"DEPTH_WRITE_ALL\""; "\"DEPTH_WRITE_ZERO\"" ]
-              "DepthFunction", [ "LESS"; "LESS_EQUAL"; "EQUAL"; "GREATER"; "GREATER_EQUAL"; "ALWAYS"; "NEVER" ]
-              "StencilEnable", [ "yes"; "no" ]
-              "FrontStencilFunc",
-              [ "ALWAYS"; "NEVER"; "LESS"; "LESS_EQUAL"; "EQUAL"; "GREATER"; "GREATER_EQUAL"; "NOT_EQUAL" ]
-              "FrontStencilPassOp", [ "KEEP"; "ZERO"; "REPLACE"; "INCR"; "DECR"; "INVERT"; "INCR_SAT"; "DECR_SAT" ]
-              "FrontStencilFailOp", [ "KEEP"; "ZERO"; "REPLACE"; "INCR"; "DECR"; "INVERT"; "INCR_SAT"; "DECR_SAT" ]
-              "FrontStencilDepthFailOp",
-              [ "KEEP"; "ZERO"; "REPLACE"; "INCR"; "DECR"; "INVERT"; "INCR_SAT"; "DECR_SAT" ] ]
-
     let completeFromResources (resources: Resource seq) pos filepath filetext =
         let snapshots, current = collectSnapshots resources filepath filetext
         let includeNames = snapshotIncludeNames snapshots
@@ -1078,6 +1016,9 @@ module PdxShaderFeatures =
         else
             let referenceValues detail values =
                 values |> List.map (fun value -> referenceCompletion (not insideString) value detail)
+            let stateProperties kind detail =
+                PdxShaderSemantics.fieldsForKind kind
+                |> List.map (fun value -> completionItem value detail CompletionCategory.Value)
             let contextualCompletions () =
                 match enclosingKind, previousToken |> Option.map _.kind with
                 | Some PdxShaderSyntax.ShaderNodeKind.VertexStruct, Some PdxShaderSyntax.ShaderTokenKind.Colon ->
@@ -1089,13 +1030,13 @@ module PdxShaderFeatures =
                     effectProperties |> List.map (fun value -> completionItem value "Effect property" CompletionCategory.Value)
                 | Some PdxShaderSyntax.ShaderNodeKind.Sampler, _
                 | Some PdxShaderSyntax.ShaderNodeKind.Samplers, _ ->
-                    samplerProperties |> List.map (fun value -> completionItem value "Sampler property" CompletionCategory.Value)
+                    stateProperties PdxShaderSyntax.Sampler "Sampler property"
                 | Some PdxShaderSyntax.ShaderNodeKind.BlendState, _ ->
-                    blendProperties |> List.map (fun value -> completionItem value "BlendState property" CompletionCategory.Value)
+                    stateProperties PdxShaderSyntax.BlendState "BlendState property"
                 | Some PdxShaderSyntax.ShaderNodeKind.DepthStencilState, _ ->
-                    depthStencilProperties |> List.map (fun value -> completionItem value "DepthStencilState property" CompletionCategory.Value)
+                    stateProperties PdxShaderSyntax.DepthStencilState "DepthStencilState property"
                 | Some PdxShaderSyntax.ShaderNodeKind.RasterizerState, _ ->
-                    rasterizerProperties |> List.map (fun value -> completionItem value "RasterizerState property" CompletionCategory.Value)
+                    stateProperties PdxShaderSyntax.RasterizerState "RasterizerState property"
                 | Some PdxShaderSyntax.ShaderNodeKind.Includes, _ ->
                     includeNames |> Set.toList |> List.sort |> referenceValues "FX include"
                 | _ -> snippets
@@ -1123,11 +1064,9 @@ module PdxShaderFeatures =
             | Some name when name.Equals("Defines", StringComparison.OrdinalIgnoreCase) ->
                 conditionNames |> referenceValues "FX preprocessor define"
             | Some name ->
-                propertyValues
-                |> Map.tryPick (fun property values ->
-                    if property.Equals(name, StringComparison.OrdinalIgnoreCase) then Some values else None)
-                |> Option.map (List.map (fun value -> valueCompletion value (sprintf "%s value" name)))
-                |> Option.defaultWith contextualCompletions
+                match PdxShaderSemantics.completionValues name with
+                | [] -> contextualCompletions ()
+                | values -> values |> List.map (fun value -> valueCompletion value (sprintf "%s value" name))
             | None -> contextualCompletions ()
 
     let completion (resourceManager: ResourceManager<_>) pos filepath filetext =

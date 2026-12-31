@@ -575,12 +575,37 @@ module PdxShaderSyntax =
                             let statementEnd =
                                 let mutable probe = current
                                 let mutable found = false
+                                let mutable depth = 0
+                                let mutable seenEquals = false
 
                                 while probe + 1 < endIndex && not found do
-                                    if tokens[probe].kind = Semicolon || tokens[probe].kind = NewLine then
-                                        found <- true
-                                    else
+                                    match tokens[probe].kind with
+                                    | Semicolon when depth = 0 -> found <- true
+                                    | NewLine when depth = 0 -> found <- true
+                                    | Equals ->
+                                        seenEquals <- true
                                         probe <- probe + 1
+                                    | OpenParen
+                                    | OpenBracket
+                                    | OpenBrace ->
+                                        depth <- depth + 1
+                                        probe <- probe + 1
+                                    | CloseParen
+                                    | CloseBracket
+                                    | CloseBrace ->
+                                        depth <- max 0 (depth - 1)
+                                        probe <- probe + 1
+                                    | Identifier when depth = 0 && seenEquals ->
+                                        let next = nextSignificant (probe + 1) endIndex
+
+                                        if next < endIndex && tokens[next].kind = Equals then
+                                            // Whitespace, not newlines, separates engine tokens.
+                                            // Split `A = 1 B = 2` at B without touching expression values.
+                                            found <- true
+                                            probe <- probe - 1
+                                        else
+                                            probe <- probe + 1
+                                    | _ -> probe <- probe + 1
 
                                 probe
                             let nodeKind =

@@ -1,35 +1,35 @@
 ﻿{
   "schemaVersion": 1,
   "game": "stellaris",
-  "gameVersion": "4.4.6",
+  "gameVersion": "4.6.2",
   "sourceDirectory": "gfx/FX",
   "summary": {
-    "fileCount": 72,
-    "shaderFiles": 49,
+    "fileCount": 73,
+    "shaderFiles": 50,
     "fxhFiles": 23,
-    "totalBytes": 357710,
-    "effectDeclarations": 473,
-    "uniqueEffectNames": 438,
-    "vertexMainCodeDeclarations": 69,
+    "totalBytes": 366541,
+    "effectDeclarations": 481,
+    "uniqueEffectNames": 446,
+    "vertexMainCodeDeclarations": 70,
     "uniqueVertexMainCodeNames": 30,
-    "pixelMainCodeDeclarations": 104,
-    "uniquePixelMainCodeNames": 63,
-    "constantBufferDeclarations": 78,
-    "uniqueConstantBufferNames": 50,
-    "blendStateDeclarations": 62,
-    "depthStencilStateDeclarations": 30,
-    "rasterizerStateDeclarations": 28,
+    "pixelMainCodeDeclarations": 106,
+    "uniquePixelMainCodeNames": 64,
+    "constantBufferDeclarations": 80,
+    "uniqueConstantBufferNames": 52,
+    "blendStateDeclarations": 65,
+    "depthStencilStateDeclarations": 31,
+    "rasterizerStateDeclarations": 29,
     "uniqueBlendStateNames": 12,
     "uniqueDepthStencilStateNames": 3,
     "uniqueRasterizerStateNames": 3,
     "uniqueDefines": 42,
-    "includeEntries": 122,
+    "includeEntries": 124,
     "uniqueIncludeFiles": 18,
-    "compileUnitRoots": 49,
+    "compileUnitRoots": 50,
     "missingIncludes": 0,
     "ambiguousIncludes": 0,
     "includeCycles": 0,
-    "diagnosticCount": 26
+    "diagnosticCount": 28
   },
   "files": [
     {
@@ -69,8 +69,8 @@
     },
     {
       "path": "gfx/FX/border.shader",
-      "size": 7380,
-      "sha256": "f36b7115beb2172f133851a2cb27249bdd9a8a105349b66d1fc131445335e230"
+      "size": 7329,
+      "sha256": "166889ae3cae70d75fe1cd346154a28ce012608a6589d216238742ed28d09d4b"
     },
     {
       "path": "gfx/FX/borders.fxh",
@@ -114,8 +114,8 @@
     },
     {
       "path": "gfx/FX/color.shader",
-      "size": 710,
-      "sha256": "7028539982c18a453e0e1267e1bde19384275cf4b8879f78de624638fa33cf69"
+      "size": 810,
+      "sha256": "5ff4685ef1f00517f13be3a91106fa661dfa1b12c1b7a5dcd2f52d0620debf66"
     },
     {
       "path": "gfx/FX/color_lut.fxh",
@@ -218,6 +218,11 @@
       "sha256": "5d99120e78875e3938f25ae11daab092649b3b968afb9da6b06a9a60507813e3"
     },
     {
+      "path": "gfx/FX/ideology_border.shader",
+      "size": 3582,
+      "sha256": "42f3784f3237f145239f824daaec00505b5402b0761dc2eda0d3477fff824fbb"
+    },
+    {
       "path": "gfx/FX/lines.shader",
       "size": 1154,
       "sha256": "8be1ced908341af42f6965b2ea1314881c727360d3ba35475c3fc64ce5ebab23"
@@ -234,8 +239,8 @@
     },
     {
       "path": "gfx/FX/pdxmesh.shader",
-      "size": 121636,
-      "sha256": "42a8b6e7fdde43b2b1658ed29dfee635bee20e7ad9907e6fe572d78edc1f1be9"
+      "size": 123174,
+      "sha256": "836a42d9ab2d5120df26e26621279c91155397e8613101426547ed07c8a12e56"
     },
     {
       "path": "gfx/FX/pdxmesh_astral_rift.fxh",
@@ -259,8 +264,8 @@
     },
     {
       "path": "gfx/FX/pdxmesh_ship.fxh",
-      "size": 14697,
-      "sha256": "a3492316da012f61536d10bc2bd651234efca48be29fcfba7d723912a0baf65d"
+      "size": 18340,
+      "sha256": "40f44714771afa6020cc2903fde4b13ab1647d839d6f15b758e2277d08558ad8"
     },
     {
       "path": "gfx/FX/planet_destruction.shader",
@@ -284,8 +289,8 @@
     },
     {
       "path": "gfx/FX/progress_radial.shader",
-      "size": 1865,
-      "sha256": "b96f8c22f3d4c315ef75cde3d3e5ef490079be56f23f16b88343c3b291ea94d4"
+      "size": 2033,
+      "sha256": "9f91d63e51987f9c4163335b54e631d8679a519d967eb7a6d15f376a9ebc2f5e"
     },
     {
       "path": "gfx/FX/progress_startend.shader",
@@ -299,8 +304,8 @@
     },
     {
       "path": "gfx/FX/psionic_aura_hyperlane.shader",
-      "size": 3138,
-      "sha256": "8ad7f6fe0a91088b7de64390d9e98ce3fd12258d944f0e4a3b11043f3aca39bd"
+      "size": 2989,
+      "sha256": "a50c40998db88f0e1ff38115a302e8b29ab65fef9370c63862f65a0b8f3576f9"
     },
     {
       "path": "gfx/FX/restorescene.shader",
@@ -396,7 +401,7 @@
   "diagnosticsByCode": {
     "CWFX001": 3,
     "CWFX104": 2,
-    "CWFX403": 21
+    "CWFX403": 23
   },
   "diagnostics": [
     {
@@ -453,6 +458,16 @@
       "code": "CWFX403",
       "file": "gfx/FX/downsample_luminance.shader",
       "message": "Resource binding b2 may be declared more than once."
+    },
+    {
+      "code": "CWFX403",
+      "file": "gfx/FX/ideology_border.shader",
+      "message": "Resource binding b0 may be declared more than once."
+    },
+    {
+      "code": "CWFX403",
+      "file": "gfx/FX/ideology_border.shader",
+      "message": "Resource binding b0 may be declared more than once."
     },
     {
       "code": "CWFX403",

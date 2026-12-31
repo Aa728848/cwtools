@@ -233,7 +233,7 @@ let private buildSnapshot (stellarisRoot: string) =
         JsonValue.Record
             [| "schemaVersion", jsonInt 1
                "game", JsonValue.String "stellaris"
-               "gameVersion", JsonValue.String "4.4.6"
+               "gameVersion", JsonValue.String "4.6.2"
                "sourceDirectory", JsonValue.String "gfx/FX"
                "summary", summaryJson
                "files", JsonValue.Array filesJson
@@ -367,7 +367,7 @@ let private diffBaseline (baselinePath: string) (snapshotJson: JsonValue) (files
 
 [<Tests>]
 let vanillaShaderBaselineTests =
-    testList "vanilla 4.4.6 shader baselines"
+    testList "vanilla 4.6.2 shader baselines"
       [ testCase "gfx/FX shader baseline snapshot" (fun () ->
           let stellarisPath = Environment.GetEnvironmentVariable("CWTOOLS_STELLARIS_PATH")
 
@@ -381,7 +381,7 @@ let vanillaShaderBaselineTests =
 
           let baselineDir = Path.Combine(__SOURCE_DIRECTORY__, "ShaderBaseline")
           Directory.CreateDirectory baselineDir |> ignore
-          let baselinePath = Path.Combine(baselineDir, "vanilla-4.4.6.json")
+          let baselinePath = Path.Combine(baselineDir, "vanilla-4.6.2.json")
 
           printfn "vanilla shader baseline (%s):" (stopwatch.Elapsed.ToString())
           for line in summaryLines do
@@ -431,7 +431,7 @@ let vanillaShaderBaselineTests =
 
           let model =
               Seq.append shaderResources interfaceResources
-              |> fun resources -> PdxShaderRuntime.buildModel (Some "4.4.6") resources []
+              |> fun resources -> PdxShaderRuntime.buildModel (Some "4.6.2") resources []
 
           Expect.isGreaterThan model.interfaceSprites.Length 1000 "Vanilla interface effectFile sprites must be modeled"
           Expect.isGreaterThan model.guiSpriteUses.Length 1000 "Vanilla static GUI sprite uses must be modeled"

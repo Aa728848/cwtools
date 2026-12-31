@@ -707,6 +707,10 @@ module STLGameFunctions =
         lookup.coreModifiers <- embedded.modifiers
         let rulesWithMod = rules.Concat(Hooks.addModifiersWithScopes lookup).ToArray()
         let rulesWithEmbeddedScopes = addTriggerDocsScopes lookup rulesWithMod
+
+        for diagnostic in PdxShaderSemantics.configureFromRules rulesWithEmbeddedScopes lookup.enumDefs do
+            CWTools.Utilities.Utils.logWarning (sprintf "PdxShaderSemantics: %s" diagnostic)
+
         rulesWithEmbeddedScopes
 
 

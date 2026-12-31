@@ -84,6 +84,7 @@
         <Compile Include="Game/ScriptedEffectExpansion.fs"/>
         <Compile Include="Game/RulesManager.fs"/>
         <Compile Include="Game/PdxShaderSyntax.fs"/>
+        <Compile Include="Game/PdxShaderSemantics.fs"/>
         <Compile Include="Game/PdxShaderPreprocessor.fs"/>
         <Compile Include="Game/PdxShaderHlsl.fs"/>
         <Compile Include="Game/PdxShaderProject.fs"/>

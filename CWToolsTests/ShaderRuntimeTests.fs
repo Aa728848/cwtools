@@ -319,6 +319,35 @@ let shaderRuntimeAbiCatalogTests =
               Expect.equal stale.reachability EngineOrUnreferenced "version-mismatched entries must not classify"
               Expect.equal model.staleCatalogCount 1 "one stale entry is reported"
           }
+          test "automatic inventory entries never classify as engine_hardcoded" {
+              let catalogText =
+                  """{ "entries": [
+                        { "game": "stellaris", "game_version": "4.4.6", "entry_kind": "effect", "name": "EngineEffect", "evidence": "manual_runtime_test", "rename_policy": "forbidden" },
+                        { "game": "stellaris", "game_version": "4.4.6", "entry_kind": "effect", "name": "ScanEffect", "evidence": "automatic_inventory", "rename_policy": "forbidden" }
+                     ] }"""
+
+              let resources =
+                  [ shaderResource
+                        "C:/mod/gfx/FX/engine.shader"
+                        "gfx/FX/engine.shader"
+                        ((effectText "EngineEffect") + (effectText "ScanEffect")) ]
+
+              let model = buildWithCatalog (Some "4.4.6") catalogText resources
+
+              match (effectReachability model "EngineEffect" |> Option.get).reachability with
+              | EngineHardcoded _ -> ()
+              | other -> failtestf "curated evidence must still classify, got %A" other
+
+              let scanned = effectReachability model "ScanEffect" |> Option.get
+              Expect.equal scanned.reachability EngineOrUnreferenced "an inventory row is only a declaration record"
+              Expect.equal model.catalog.Length 1 "only reviewed entries enter the active classification catalog"
+              Expect.equal model.staleCatalogCount 0 "inventory evidence is active but non-authoritative, not stale"
+
+              match renamePolicy model "ScanEffect" with
+              | RenameRequiresExplicitForce reason ->
+                  Expect.stringContains reason "no textual caller and no catalog entry" "unreviewed inventory cannot prove engine use or authorize an automatic rename"
+              | other -> failtestf "inventory-only Effects must require explicit force, got %A" other
+          }
           test "unknown analysis version makes every ABI catalog entry stale" {
               let catalogText =
                   """{ "entries": [

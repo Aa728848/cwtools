@@ -932,8 +932,13 @@ module PdxShaderRuntime =
         catalogLoadedFrom <- None
         catalogDiagnostics <- []
 
-    /// Catalog entries that may classify Effects (stale entries never do).
-    let activeCatalog () = catalogEntries |> List.filter (fun entry -> not entry.stale)
+    /// Catalog entries that may classify Effects. Automatic inventory entries prove
+    /// only that a declaration exists; they are never reviewed engine-entry evidence.
+    let activeCatalog () =
+        catalogEntries
+        |> List.filter (fun entry ->
+            not entry.stale
+            && entry.evidence <> AutomaticInventory)
 
     let catalogInfo () = catalogLoadedFrom, catalogEntries
 
@@ -1820,7 +1825,7 @@ module PdxShaderRuntime =
                     source.text)
         let catalog = activeCatalog ()
         let rendererContracts = activeSpriteRendererContracts ()
-        let staleCatalogCount = catalogEntries.Length - catalog.Length
+        let staleCatalogCount = catalogEntries |> List.filter (fun entry -> entry.stale) |> List.length
         let selectedFiles = selectedFileEvidence snapshots evidence
 
         let effects =

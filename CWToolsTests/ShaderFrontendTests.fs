@@ -11,6 +11,33 @@ open CWTools.Games.PdxShaderPreprocessor
 open CWTools.Games.PdxShaderHlsl
 open CWTools.Utilities.Position
 
+let private shaderSchemaDiagnostics =
+    CWTools.Parser.UtilityParser.initializeScopes None (Some(CWTools.Common.STLConstants.defaultScopeInputs ()))
+    let parseScope name = CWTools.Common.NewScope.scopeManager.ParseScope () name
+
+    let configPath =
+        Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../cwtools-stellaris-config/config/shader/state_constraints.cwt"))
+
+    let rules, _, enums, _, _ =
+        CWTools.Rules.RulesParser.parseConfig
+            parseScope
+            CWTools.Common.NewScope.scopeManager.AllScopes
+            CWTools.Common.NewScope.scopeManager.AnyScope
+            CWTools.Common.NewScope.scopeManager.ScopeGroups
+            configPath
+            (File.ReadAllText configPath)
+
+    let enumDefs =
+        enums
+        |> List.map (fun entry -> entry.key, ("", entry.values |> Array.map (fun value -> value, None)))
+        |> Map.ofList
+
+    PdxShaderSemantics.configureFromRules (List.toArray rules) enumDefs
+
+do
+    if not shaderSchemaDiagnostics.IsEmpty then
+        failwithf "Shader CWT schema failed to compile: %A" shaderSchemaDiagnostics
+
 [<Tests>]
 let shaderSyntaxTests =
     testList
@@ -37,6 +64,13 @@ let shaderSyntaxTests =
                   "unknown dialect blocks are retained as lossless property nodes"
           }
 
+          test "splits consecutive scalar assignments on one line" {
+              let text = "BlendState Inline { BlendEnable = yes SourceBlend = src_alpha WriteMask = RED|GREEN }\n"
+              let tree = PdxShaderSyntax.parse "inline.shader" text
+              let properties = PdxShaderSyntax.nodesOfKind ShaderNodeKind.Property tree |> List.choose _.name
+              Expect.equal properties [ "BlendEnable"; "SourceBlend"; "WriteMask" ] "each key is its own property node"
+              Expect.isEmpty tree.diagnostics "separating properties with whitespace is valid"
+          }
           test "reports unterminated strings, comments, blocks and HLSL without throwing" {
               for text in [ "Effect A {"; "/* never closed"; "\"never closed"; "VertexShader = { MainCode A [[ float4 x;" ] do
                   let tree = PdxShaderSyntax.parse "broken.shader" text
@@ -423,4 +457,52 @@ let shaderModFixtureAndStressTests =
                   let before = PdxShaderSyntax.parse "before.shader" text |> PdxShaderSyntax.nodesOfKind ShaderNodeKind.Effect |> List.choose _.name
                   let after = PdxShaderSyntax.parse "after.shader" formatted |> PdxShaderSyntax.nodesOfKind ShaderNodeKind.Effect |> List.choose _.name
                   Expect.equal after before "parse/format/parse preserves declarations"
+          } ]
+
+[<Tests>]
+let shaderSourceDerivedSemanticTests =
+    testList
+        "pdx shader 4.6.2 state constraints"
+        [ test "checks render-state and sampler values but preserves dialect extensions" {
+              let text =
+                  "Samplers = { Filter = {\n"
+                  + "    MinFilter = bilinear\n"
+                  + "    MagFilter = linear\n"
+                  + "    AddressU = mirror_once;\n"
+                  + "    Type = shadow;\n"
+                  + "    MaxAnisotropy = 16\n"
+                  + "    MipMapLodBias = -2.5\n"
+                  + "    UnknownExtension = keep-me\n"
+                  + "} }\n"
+                  + "BlendState Alpha { BlendEnable = yes SourceBlend = src_alpha BlendOp = BLEND_OP_ADD WriteMask = RED|GREEN }\n"
+                  + "BlendState Broken { BlendEnable = maybe WriteMask = 0x0F }\n"
+                  + "DepthStencilState Depth { DepthWriteMask = depth_write_all DepthFunction = comparison_less_equal }\n"
+                  + "RasterizerState Raster { CullMode = cw FillMode = fill_solid FrontCCW = no }\n"
+                  + "Sampler Dynamic { MinFilter = @runtime_filter }\n"
+
+              let diagnostics = PdxShaderSyntax.parse "states.shader" text |> PdxShaderSemantics.validate
+              let codes = diagnostics |> List.map _.code |> List.sort
+              Expect.equal codes [ "CWFX401"; "CWFX401"; "CWFX401"; "CWFX404" ] "three enum/mask errors and one boolean error are isolated"
+              Expect.exists diagnostics (fun item -> item.message.Contains("MinFilter")) "sampler value is tied to its field"
+              Expect.exists diagnostics (fun item -> item.message.Contains("BlendEnable")) "render-state boolean is checked"
+              Expect.exists diagnostics (fun item -> item.message.Contains("WriteMask")) "numeric write masks are not accepted by the 4.6.2 parser"
+          }
+          test "state field membership comes from the CWT schema" {
+              Expect.containsAll
+                  (PdxShaderSemantics.fieldsForKind PdxShaderSyntax.Sampler)
+                  [ "MinFilter"; "AddressU"; "Type"; "MaxAnisotropy"; "MipMapLodBias" ]
+                  "Sampler fields are compiled from alias[shader:state_rules]"
+
+              Expect.contains
+                  (PdxShaderSemantics.fieldsForKind PdxShaderSyntax.BlendState)
+                  "WriteMask"
+                  "render-state fields are also CWT-defined"
+          }
+          test "completion values follow current engine enums rather than legacy masks" {
+              Expect.containsAll (PdxShaderSemantics.completionValues "AddressU") [ "mirror_once"; "wrap" ] "all address modes are offered"
+              Expect.containsAll (PdxShaderSemantics.completionValues "MinFilter") [ "anisotropic"; "none" ] "filter enum is complete"
+              Expect.containsAll (PdxShaderSemantics.completionValues "Type") [ "shadow"; "cube" ] "shadow textures are represented"
+              Expect.contains (PdxShaderSemantics.completionValues "CullMode") "cull_back" "modern cull spelling is offered"
+              Expect.isFalse ((PdxShaderSemantics.completionValues "CullMode") |> List.contains "cw") "cw is not a 4.6.2 cull mode"
+              Expect.isFalse ((PdxShaderSemantics.completionValues "WriteMask") |> List.contains "0x0F") "numeric masks are not parsed as write masks"
           } ]
