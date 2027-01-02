@@ -77,6 +77,8 @@ shader support, and scripted-type discovery and refresh.
 
 ### Change boundary
 
+The current module map, runtime pipeline, standalone boundaries, and invariants live in [ARCHITECTURE.md](ARCHITECTURE.md).
+
 - Put reusable parser, validator, game-model, shader, or scripted-type semantics
   in this repository.
 - Keep VS Code Extension Host, Webview, AI runner, MCP adapter, and packaging
@@ -104,9 +106,9 @@ definition additions, edits, and removals.
 
 ### Rules Data Baseline / 规则数据基线
 
-The test suite uses `CWToolsTests/testfiles/stellarisconfig` as a frozen offline test baseline. To run tests against the live rules repository (e.g. `submodules/cwtools-stellaris-config`), set the `CWTEST_STELLARIS_CONFIG` environment variable to the live config path.
+The test suite uses `CWToolsTests/testfiles/stellarisconfig` as a frozen offline test baseline. To run tests against the live rules repository (e.g. `submodules/cwtools-stellaris-config`), set the `CWTEST_STELLARIS_CONFIG` environment variable to the rules checkout root that contains `config/`.
 
-测试套件以 `CWToolsTests/testfiles/stellarisconfig` 作为离线冻结测试基线。如需针对活规则仓库（例如 `submodules/cwtools-stellaris-config`）运行测试，可设置环境变量 `CWTEST_STELLARIS_CONFIG` 指向最新规则目录。
+测试套件以 `CWToolsTests/testfiles/stellarisconfig` 作为离线冻结测试基线。如需针对活规则仓库（例如 `submodules/cwtools-stellaris-config`）运行测试，可设置环境变量 `CWTEST_STELLARIS_CONFIG` 指向包含 `config/` 的规则检出根目录。
 
 ### Standalone Tooling & Diagnostic Harnesses / 独立工具与诊断装置
 
