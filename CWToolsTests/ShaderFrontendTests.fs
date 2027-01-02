@@ -10,13 +10,14 @@ open CWTools.Games.PdxShaderSyntax
 open CWTools.Games.PdxShaderPreprocessor
 open CWTools.Games.PdxShaderHlsl
 open CWTools.Utilities.Position
+open TestHelpers
 
 let private shaderSchemaDiagnostics =
     CWTools.Parser.UtilityParser.initializeScopes None (Some(CWTools.Common.STLConstants.defaultScopeInputs ()))
     let parseScope name = CWTools.Common.NewScope.scopeManager.ParseScope () name
 
     let configPath =
-        Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../cwtools-stellaris-config/config/shader/state_constraints.cwt"))
+        Path.Combine(stellarisConfigRoot.Value, "config", "shader", "state_constraints.cwt")
 
     let rules, _, enums, _, _ =
         CWTools.Rules.RulesParser.parseConfig
